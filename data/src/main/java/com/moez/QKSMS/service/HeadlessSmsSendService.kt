@@ -25,6 +25,7 @@ import android.telephony.TelephonyManager
 import dagger.android.AndroidInjection
 import dev.octoshrimpy.quik.interactor.SendNewMessage
 import dev.octoshrimpy.quik.repository.ConversationRepository
+import timber.log.Timber
 import javax.inject.Inject
 
 class HeadlessSmsSendService : IntentService("HeadlessSmsSendService") {
@@ -39,6 +40,9 @@ class HeadlessSmsSendService : IntentService("HeadlessSmsSendService") {
             val recipients = intent.data?.let(::getRecipients)?.split(";") ?: return@let
 
             val conversation = conversationRepo.getOrCreateConversation(recipients)
+
+            // Logs the thread only, never the text. SendNewMessage marks the thread read.
+            Timber.i("Respond-via-message for thread ${conversation?.id}")
 
             sendNewMessage.execute(SendNewMessage.Params(
                 -1, 0, recipients, body, conversation?.sendAsGroup ?: false
