@@ -497,6 +497,11 @@ class ConversationRepositoryImpl @Inject constructor(
     // updateConversations() recomputing lastMessage.
     override fun deleteConversations(vararg threadIds: Long) {
         Realm.getDefaultInstance().use { realm ->
+            // The interactor runs on a background thread, where a cached Realm instance can be
+            // pinned to an old version (see exportBlockedAddresses). Refresh so a conversation
+            // that was created/updated since the last refresh is still found and cleared here,
+            // instead of silently staying in the inbox until some later refresh.
+            realm.refresh()
             val conversations = realm.where(Conversation::class.java)
                 .anyOf("id", threadIds)
                 .findAll()
