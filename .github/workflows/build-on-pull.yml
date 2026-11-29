@@ -81,14 +81,16 @@ jobs:
           echo "Multiple APKs found: ${apk_files[*]}" >&2
           exit 1
         fi
-        mv "${apk_files[0]}" presentation/build/outputs/apk/debug/FoxholeMessages-debug.apk
+        apk_name="$(basename "${apk_files[0]}")"
+        echo "APK_NAME=$apk_name" >> "$GITHUB_ENV"
+        echo "Built APK: $apk_name"
 
     # Upload before lint/tests so a test failure does not hide a buildable APK.
     - name: Upload App
       uses: actions/upload-artifact@v7
       with:
-        name: apk-debug
-        path: presentation/build/outputs/apk/debug/FoxholeMessages-debug.apk
+        name: ${{ env.APK_NAME }}
+        path: presentation/build/outputs/apk/debug/FoxholeMessages-v*-debug.apk
         if-no-files-found: error
         retention-days: 30
 
