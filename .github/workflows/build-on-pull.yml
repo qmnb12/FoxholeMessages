@@ -82,15 +82,18 @@ jobs:
           exit 1
         fi
         apk_name="$(basename "${apk_files[0]}")"
-        echo "APK_NAME=$apk_name" >> "$GITHUB_ENV"
-        echo "Built APK: $apk_name"
+        short_sha="$(git rev-parse --short=7 HEAD)"
+        versioned_name="${apk_name%.apk}-${short_sha}.apk"
+        mv "${apk_files[0]}" "presentation/build/outputs/apk/debug/${versioned_name}"
+        echo "APK_NAME=$versioned_name" >> "$GITHUB_ENV"
+        echo "Built APK: $versioned_name"
 
     # Upload before lint/tests so a test failure does not hide a buildable APK.
     - name: Upload App
       uses: actions/upload-artifact@v7
       with:
         name: ${{ env.APK_NAME }}
-        path: presentation/build/outputs/apk/debug/FoxholeMessages-v*-debug.apk
+        path: presentation/build/outputs/apk/debug/FoxholeMessages-v*-debug*.apk
         if-no-files-found: error
         retention-days: 30
 
