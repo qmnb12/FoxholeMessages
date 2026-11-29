@@ -32,6 +32,10 @@ class DeleteConversations @Inject constructor(
     override fun buildObservable(params: List<Long>): Flowable<*> {
         return Flowable.just(params.toLongArray())
                 .doOnNext { threadIds -> conversationRepo.deleteConversations(*threadIds) }
+                // Safety net: recompute lastMessage from remaining non-deleted messages. This
+                // keeps the conversation hidden if deleteConversations missed it on a stale
+                // Realm snapshot, and correctly unhides it if a new message arrived mid-delete.
+                .doOnNext { threadIds -> conversationRepo.updateConversations(threadIds.toList()) }
                 .doOnNext { threadIds -> threadIds.forEach(notificationManager::update) }
                 .flatMap { updateBadge.buildObservable(Unit) } // Update the badge
     }
