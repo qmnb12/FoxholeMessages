@@ -1,5 +1,16 @@
 [
   {
+    "versionCode": 2274,
+    "versionName": "2.4.13",
+    "fixed": [
+      "Deleting messages is now reliable even while a background sync is running; deleted messages no longer stay visible or reappear",
+      "Deleting conversations hides them immediately and no longer fails silently when the SMS database is being rebuilt",
+      "Message ids stay stable across full syncs, so delete confirmations, Trash restores and notification actions always target the intended message",
+      "Permanent delete from Trash runs off the UI thread and removes the provider copy of the message",
+      "Trashed messages no longer appear in unread counts or notification summaries while a conversation refreshes"
+    ]
+  },
+  {
     "versionCode": 2269,
     "versionName": "2.4.8",
     "fixed": [

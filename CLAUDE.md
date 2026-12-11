@@ -847,6 +847,24 @@ inline under each item as they're completed.
    interactor mirror `purgeTrash()`/`PurgeTrash` minus the age filter
    (deletes every message with a non-null `deletedAt`, not just ones
    past the 30-day cutoff).
+
+   **Delete reliability pass (2.4.13).** Full sync used to call
+   `removeOldMessages()` + `keys.reset()` and renumber every message
+   from 1 while rebuilding, so any id captured by an open delete
+   dialog, Trash row, or notification PendingIntent could point at a
+   different message (or none) once a sync committed. Full sync now
+   snapshots `(type, contentId) -> id` before clearing and re-inserts
+   provider messages with their previous local id, seeding the shared
+   `KeyManager` above the old max instead of resetting it
+   (`KeyManager.ensureMax`). Delete/restore/purge paths also query
+   *inside* their write transactions now (`BaseRealm.beginTransaction`
+   advances to the latest version) instead of passing pre-fetched
+   RealmResults into `executeTransaction`, and Trash's "delete
+   forever" runs on `Schedulers.io()` rather than a main-thread write.
+   The inbox and compose screens also hide selected rows optimistically
+   and clear that state from the interactor's completion callback, so a
+   slow delete can't look ignored and a no-op delete can't leave rows
+   hidden forever.
 4. **Custom inbox tabs.** Let the user create, rename, delete, and
    reorder tabs, instead of the fixed Personal/Transactions/
    Promotions/Starred set. Requested UX: a "+" at the end of the tab
