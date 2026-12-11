@@ -223,9 +223,11 @@ a pure fix).
    on `master` — it builds, signs, and publishes the GitHub Release
    automatically.
 
-Required repo secrets (already configured as of this writing):
-`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-`ANDROID_KEY_ALIAS` (`foxhole_messages_release`), `ANDROID_KEY_PASSWORD`.
+Required repo secrets: `SIGNING_KEY_BASE64`, `SIGNING_STORE_PASSWORD`,
+`SIGNING_KEY_ALIAS` (`foxhole_messages_release`), `SIGNING_KEY_PASSWORD`
+(the same four used by `build-on-pull.yml`; `build-and-release.yml`
+falls back to the older `ANDROID_*` names if those are configured
+instead).
 
 **The release keystore is the app's permanent signing identity** — every
 future release must be signed with the same key or existing users can't
