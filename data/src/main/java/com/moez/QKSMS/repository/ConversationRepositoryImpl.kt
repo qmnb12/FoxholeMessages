@@ -74,6 +74,7 @@ class ConversationRepositoryImpl @Inject constructor(
             .isNotEmpty("recipients")
             .beginGroup()
             .isNotNull("lastMessage")
+            .isNull("lastMessage.deletedAt")
             .or()
             .isNotEmpty("draft")
             .endGroup()
@@ -100,6 +101,7 @@ class ConversationRepositoryImpl @Inject constructor(
             val conversations = realm.where(Conversation::class.java)
                 .notEqualTo("id", 0L)
                 .isNotNull("lastMessage")
+                .isNull("lastMessage.deletedAt")
                 .beginGroup()
                 .equalTo("pinned", true)
                 .or()
@@ -235,6 +237,7 @@ class ConversationRepositoryImpl @Inject constructor(
                 .equalTo("archived", archived)
                 .equalTo("blocked", false)
                 .equalTo("lastMessage.seen", false)
+                .isNull("lastMessage.deletedAt")
                 .sort(
                     arrayOf("lastMessage.date"),
                     arrayOf(Sort.DESCENDING)
@@ -250,6 +253,7 @@ class ConversationRepositoryImpl @Inject constructor(
                 .equalTo("archived", archived)
                 .equalTo("blocked", false)
                 .equalTo("lastMessage.read", false)
+                .isNull("lastMessage.deletedAt")
                 .sort(
                     arrayOf("lastMessage.date"),
                     arrayOf(Sort.DESCENDING)
@@ -390,28 +394,29 @@ class ConversationRepositoryImpl @Inject constructor(
 
     override fun updateConversations(threadIds: Collection<Long>) =
         Realm.getDefaultInstance().use { realm ->
-            realm.refresh()
-
             if (threadIds.isNotEmpty()) {
-                val conversations = realm.where(Conversation::class.java)
-                    .anyOf("id", threadIds.toLongArray())
-                    .findAll()
+                realm.executeTransaction { transaction ->
+                    val conversations = transaction.where(Conversation::class.java)
+                        .anyOf("id", threadIds.toLongArray())
+                        .findAll()
 
-                // Fetch all candidate messages in one query and keep the first (newest) message
-                // per thread, instead of issuing one query for every changed conversation.
-                val latestMessageByThreadId = HashMap<Long, Message>()
-                realm.where(Message::class.java)
-                    .anyOf("threadId", threadIds.toLongArray())
-                    .isNull("deletedAt")
-                    .sort("date", Sort.DESCENDING)
-                    .findAll()
-                    .forEach { message ->
-                        if (!latestMessageByThreadId.containsKey(message.threadId)) {
-                            latestMessageByThreadId[message.threadId] = message
+                    // Fetch all candidate messages in one query and keep the first (newest)
+                    // message per thread, instead of issuing one query for every changed
+                    // conversation. The queries run inside the transaction: beginTransaction
+                    // advances the instance to the latest version, so pre-transaction results
+                    // cannot be invalidated by a provider sync that commits in between.
+                    val latestMessageByThreadId = HashMap<Long, Message>()
+                    transaction.where(Message::class.java)
+                        .anyOf("threadId", threadIds.toLongArray())
+                        .isNull("deletedAt")
+                        .sort("date", Sort.DESCENDING)
+                        .findAll()
+                        .forEach { message ->
+                            if (!latestMessageByThreadId.containsKey(message.threadId)) {
+                                latestMessageByThreadId[message.threadId] = message
+                            }
                         }
-                    }
 
-                realm.executeTransaction {
                     conversations.forEach { conversation ->
                         conversation.lastMessage = latestMessageByThreadId[conversation.id]
                     }
@@ -497,20 +502,19 @@ class ConversationRepositoryImpl @Inject constructor(
     // updateConversations() recomputing lastMessage.
     override fun deleteConversations(vararg threadIds: Long) {
         Realm.getDefaultInstance().use { realm ->
-            // The interactor runs on a background thread, where a cached Realm instance can be
-            // pinned to an old version (see exportBlockedAddresses). Refresh so a conversation
-            // that was created/updated since the last refresh is still found and cleared here,
-            // instead of silently staying in the inbox until some later refresh.
-            realm.refresh()
-            val conversations = realm.where(Conversation::class.java)
-                .anyOf("id", threadIds)
-                .findAll()
-            val messages = realm.where(Message::class.java)
-                .anyOf("threadId", threadIds)
-                .isNull("deletedAt")
-                .findAll()
+            // Run the queries inside the write transaction. beginTransaction advances this
+            // (possibly cached background-thread) instance to the latest version first, so a
+            // provider sync that commits while the user is confirming cannot leave us working
+            // with deleted rows or missing messages that were inserted in the meantime.
+            realm.executeTransaction { transaction ->
+                val conversations = transaction.where(Conversation::class.java)
+                    .anyOf("id", threadIds)
+                    .findAll()
+                val messages = transaction.where(Message::class.java)
+                    .anyOf("threadId", threadIds)
+                    .isNull("deletedAt")
+                    .findAll()
 
-            realm.executeTransaction {
                 messages.forEach { message -> message.deletedAt = now() }
                 conversations.forEach { conversation ->
                     conversation.lastMessage = null

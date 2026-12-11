@@ -33,4 +33,11 @@ interface KeyManager {
      */
     fun newId(): Long
 
+    /**
+     * Makes sure [newId] never returns a value that is already in use. This is needed before a
+     * rebuild that re-inserts existing rows with their original ids, and when a fresh generator
+     * would otherwise start below ids that are still stored in Realm.
+     */
+    fun ensureMax(id: Long)
+
 }

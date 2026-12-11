@@ -233,6 +233,21 @@ class SyncRepositoryImpl @Inject constructor(
                         (message.type to message.contentId) to MessageSyncState.from(message)
                     }
 
+                // Keep each provider message on the same local id across rebuilds. Local ids are
+                // what PendingIntents, delete confirmations, Trash and dialogs hold on to; letting
+                // a rebuild renumber every row made those references silently point at a
+                // different message (or at nothing) in the window around a sync.
+                val persistedMessageIds = realm.where(Message::class.java)
+                    .findAll()
+                    .filter { message -> message.contentId != 0L }
+                    .associate { message ->
+                        (message.type to message.contentId) to message.id
+                    }
+                // Includes rows without a provider id (contentId == 0): even if the rebuild
+                // rolls back, the generator must stay above every id that is still stored.
+                val persistedMaxMessageId =
+                    realm.where(Message::class.java).max("id")?.toLong() ?: 0L
+
                 val providerCursors = mutableListOf<android.database.Cursor>()
                 try {
                     // Acquire every provider cursor before clearing local state. If any
@@ -251,8 +266,12 @@ class SyncRepositoryImpl @Inject constructor(
                         ?.also { cursor -> providerCursors.add(cursor) }
                         ?: throw IllegalStateException("Recipients provider cursor unavailable")
 
+                // Seed the shared id generator above every id that is about to be re-inserted.
+                // Do not reset it: the generator is shared with outgoing messages and emoji
+                // reactions on other threads, and a reset would hand out ids that are already
+                // in use by the rows re-inserted below.
+                keys.ensureMax(persistedMaxMessageId)
                 removeOldMessages(realm)
-                keys.reset()
 
                 val max = (partsCursor?.count ?: 0) +
                         (messageCursor?.count ?: 0) +
@@ -291,6 +310,12 @@ class SyncRepositoryImpl @Inject constructor(
                                 )
                             )
                             val message = cursorToMessage.map(Pair(cursor, messageColumns)).apply {
+                                // map() already asked the shared generator for a fresh id for
+                                // brand-new messages. Only rows that existed before the rebuild
+                                // get their previous id back, so live references to them (open
+                                // delete dialogs, Trash, notification PendingIntents) keep
+                                // pointing at the same message.
+                                persistedMessageIds[type to contentId]?.let { id = it }
                                 persistedMessageState[type to contentId]?.applyTo(this)
                                 if (isMms()) {
                                     parts = RealmList<MmsPart>().apply {

@@ -52,4 +52,15 @@ class KeyManagerImpl @Inject constructor() : KeyManager {
         return maxValue
     }
 
+    override fun ensureMax(id: Long) {
+        // Deliberately does not open a Realm: this is called from inside the full-sync write
+        // transaction, which already runs on a thread with an open instance. Callers pass a
+        // floor that covers every row currently stored, so it is safe to start the generator
+        // from there even when it has not been initialized yet.
+        if (id > maxValue) {
+            maxValue = id
+        }
+        initialized = true
+    }
+
 }

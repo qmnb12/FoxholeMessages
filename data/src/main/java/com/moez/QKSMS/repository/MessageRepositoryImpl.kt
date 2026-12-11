@@ -1188,46 +1188,47 @@ open class MessageRepositoryImpl @Inject constructor(
 
     override fun deleteMessages(messageIds: Collection<Long>) =
         Realm.getDefaultInstance().use { realm ->
-            realm.refresh()
+            val uris = ArrayList<Uri>(messageIds.size)
 
-            realm.where(Message::class.java)
-                .anyOf("id", messageIds.toLongArray())
-                .findAll()
-                ?.let { messages ->
-                    messages.mapNotNull { message ->
-                        val uri = message.getUri()
-                        if (uri != Uri.EMPTY)
-                            context.contentResolver.delete(uri, null, null)
-                    }
+            // Query inside the transaction. A cached background-thread Realm can be pinned to
+            // an old version, and beginTransaction is what advances it to the latest one before
+            // any rows are read or written.
+            realm.executeTransaction { transaction ->
+                val messages = transaction.where(Message::class.java)
+                    .anyOf("id", messageIds.toLongArray())
+                    .findAll()
 
-                    realm.executeTransaction { messages.deleteAllFromRealm() }
-                } ?: Unit
+                messages.forEach { message ->
+                    val uri = message.getUri()
+                    if (uri != Uri.EMPTY) uris.add(uri)
+                }
+
+                messages.deleteAllFromRealm()
+            }
+
+            uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
 
     override fun trashMessages(messageIds: Collection<Long>) =
         Realm.getDefaultInstance().use { realm ->
-            // A newly opened Realm already sees the latest committed data. Avoid a synchronous
-            // refresh here: it can wait behind unrelated provider-sync writes and delay a simple
-            // local soft-delete. This path only updates Realm; it does not touch the SMS provider.
-            val messages = realm.where(Message::class.java)
-                .anyOf("id", messageIds.toLongArray())
-                .findAll()
-
-            realm.executeTransaction {
-                messages.forEach { message -> message.deletedAt = now() }
+            // Query inside the transaction so a concurrent provider sync cannot invalidate
+            // pre-fetched rows between the query and the write. beginTransaction advances the
+            // instance to the latest version without an extra blocking refresh() call.
+            realm.executeTransaction { transaction ->
+                transaction.where(Message::class.java)
+                    .anyOf("id", messageIds.toLongArray())
+                    .findAll()
+                    .forEach { message -> message.deletedAt = now() }
             }
         }
 
     override fun restoreMessages(messageIds: Collection<Long>) =
         Realm.getDefaultInstance().use { realm ->
-            realm.refresh()
-
-            val messages = realm.where(Message::class.java)
-                .anyOf("id", messageIds.toLongArray())
-                .findAll()
-
-            realm.executeTransaction {
-                messages.forEach { message -> message.deletedAt = null }
+            realm.executeTransaction { transaction ->
+                transaction.where(Message::class.java)
+                    .anyOf("id", messageIds.toLongArray())
+                    .findAll()
+                    .forEach { message -> message.deletedAt = null }
             }
         }
 
@@ -1240,30 +1241,44 @@ open class MessageRepositoryImpl @Inject constructor(
 
     override fun purgeTrash(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->
-            val messages = realm.where(Message::class.java)
-                .isNotNull("deletedAt")
-                .lessThan(
-                    "deletedAt",
-                    now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
-                )
-                .findAll()
+            val uris = ArrayList<Uri>()
 
-            val uris = messages.map { it.getUri() }
+            realm.executeTransaction { transaction ->
+                val messages = transaction.where(Message::class.java)
+                    .isNotNull("deletedAt")
+                    .lessThan(
+                        "deletedAt",
+                        now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
+                    )
+                    .findAll()
 
-            realm.executeTransaction { messages.deleteAllFromRealm() }
+                messages.forEach { message ->
+                    val uri = message.getUri()
+                    if (uri != Uri.EMPTY) uris.add(uri)
+                }
+
+                messages.deleteAllFromRealm()
+            }
 
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
 
     override fun emptyTrash() =
         Realm.getDefaultInstance().use { realm ->
-            val messages = realm.where(Message::class.java)
-                .isNotNull("deletedAt")
-                .findAll()
+            val uris = ArrayList<Uri>()
 
-            val uris = messages.map { it.getUri() }
+            realm.executeTransaction { transaction ->
+                val messages = transaction.where(Message::class.java)
+                    .isNotNull("deletedAt")
+                    .findAll()
 
-            realm.executeTransaction { messages.deleteAllFromRealm() }
+                messages.forEach { message ->
+                    val uri = message.getUri()
+                    if (uri != Uri.EMPTY) uris.add(uri)
+                }
+
+                messages.deleteAllFromRealm()
+            }
 
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
@@ -1282,16 +1297,23 @@ open class MessageRepositoryImpl @Inject constructor(
 
     override fun deleteOldMessages(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->
-            val messages = realm.where(Message::class.java)
-                .lessThan(
-                    "date",
-                    now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
-                )
-                .findAll()
+            val uris = ArrayList<Uri>()
 
-            val uris = messages.map { it.getUri() }
+            realm.executeTransaction { transaction ->
+                val messages = transaction.where(Message::class.java)
+                    .lessThan(
+                        "date",
+                        now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
+                    )
+                    .findAll()
 
-            realm.executeTransaction { messages.deleteAllFromRealm() }
+                messages.forEach { message ->
+                    val uri = message.getUri()
+                    if (uri != Uri.EMPTY) uris.add(uri)
+                }
+
+                messages.deleteAllFromRealm()
+            }
 
             uris.forEach {
                 uri -> context.contentResolver.delete(uri, null, null)
@@ -1313,17 +1335,24 @@ open class MessageRepositoryImpl @Inject constructor(
 
     override fun deleteOldOtps(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->
-            val messages = realm.where(Message::class.java)
-                .equalTo("isOtp", true)
-                .lessThan(
-                    "date",
-                    now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
-                )
-                .findAll()
+            val uris = ArrayList<Uri>()
 
-            val uris = messages.map { it.getUri() }
+            realm.executeTransaction { transaction ->
+                val messages = transaction.where(Message::class.java)
+                    .equalTo("isOtp", true)
+                    .lessThan(
+                        "date",
+                        now() - TimeUnit.DAYS.toMillis(maxAgeDays.toLong())
+                    )
+                    .findAll()
 
-            realm.executeTransaction { messages.deleteAllFromRealm() }
+                messages.forEach { message ->
+                    val uri = message.getUri()
+                    if (uri != Uri.EMPTY) uris.add(uri)
+                }
+
+                messages.deleteAllFromRealm()
+            }
 
             uris.forEach {
                 uri -> context.contentResolver.delete(uri, null, null)
