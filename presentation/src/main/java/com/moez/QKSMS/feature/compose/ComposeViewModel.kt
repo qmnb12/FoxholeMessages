@@ -1449,6 +1449,12 @@ class ComposeViewModel @Inject constructor(
                 view.clearSelection()
                 deleteMessages.execute(
                     DeleteMessages.Params(messageIds, threadId),
+                    onComplete = {
+                        // The rows are excluded from the live query now. Clear the optimistic
+                        // hide even if the results listener never emitted, so a no-op delete
+                        // cannot leave bubbles permanently invisible.
+                        view.confirmPendingDeleteMessages(messageIds)
+                    },
                     onError = { error ->
                         view.restorePendingDeleteMessages(messageIds)
                         Timber.e(error, "Unable to move selected messages to Trash")

@@ -549,17 +549,34 @@ class MainActivity : QkThemedActivity(), MainView {
         blockingDialog.show(this, conversations, block)
     }
 
+    override fun hidePendingDeleteConversations(threadIds: List<Long>) =
+        allConversationsAdapters.forEach { adapter -> adapter.hidePendingDelete(threadIds) }
+
+    override fun restorePendingDeleteConversations(threadIds: List<Long>) =
+        allConversationsAdapters.forEach { adapter -> adapter.restorePendingDelete(threadIds) }
+
+    override fun confirmPendingDeleteConversations(threadIds: List<Long>) =
+        allConversationsAdapters.forEach { adapter -> adapter.confirmPendingDelete(threadIds) }
+
     override fun showDeleteDialog(conversations: List<Long>) {
+        // selectionChanges exposes the adapter's mutable backing list. Capture a stable
+        // snapshot so changing or clearing the selection while this dialog is open cannot
+        // erase the ids the user actually confirmed.
+        val confirmedThreadIds = conversations.distinct()
+        if (confirmedThreadIds.isEmpty()) return
+
         AlertDialog.Builder(this)
             .setTitle(R.string.dialog_delete_title)
             .setMessage(
                 resources.getQuantityString(
                     R.plurals.dialog_delete_message,
-                    conversations.size,
-                    conversations.size
+                    confirmedThreadIds.size,
+                    confirmedThreadIds.size
                 )
             )
-            .setPositiveButton(R.string.button_delete) { _, _ -> confirmDeleteIntent.onNext(conversations) }
+            .setPositiveButton(R.string.button_delete) { _, _ ->
+                confirmDeleteIntent.onNext(confirmedThreadIds)
+            }
             .setNegativeButton(R.string.button_cancel, null)
             .show()
     }

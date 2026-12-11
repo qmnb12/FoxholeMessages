@@ -195,6 +195,19 @@ class MessagesAdapter @Inject constructor(
         }
     }
 
+    /**
+     * The soft-delete transaction committed. Stop treating these ids as optimistically hidden
+     * even if the live results did not emit a change (for example when the ids were already
+     * gone, or when the query had no rows to update). The realm query excludes trashed messages,
+     * so the rows are either already gone or will be removed by the next results update.
+     */
+    fun confirmPendingDelete(messageIds: Collection<Long>) {
+        if (pendingDeleteIds.removeAll(messageIds.toSet())) {
+            if (pendingDeleteIds.isEmpty()) observePendingDeleteResults(null)
+            notifyDataSetChanged()
+        }
+    }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): QkViewHolder {
         // Use the parent's context to inflate the layout, otherwise link clicks will crash the app
         val inflater = LayoutInflater.from(parent.context)

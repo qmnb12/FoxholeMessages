@@ -650,12 +650,26 @@ class MainViewModel @Inject constructor(
                 .autoDisposable(view.scope())
                 .subscribe()
 
-        // Delete the conversation
+        // Delete the conversation. Hide the rows immediately: the Realm transaction can wait
+        // behind an in-flight full sync, and a row that stays visible for that whole window
+        // looks like the tap was ignored. The helpers clear the optimistic hide once the
+        // transaction completes, or restore the rows if it fails.
         view.confirmDeleteIntent
                 .autoDisposable(view.scope())
                 .subscribe { conversations ->
-                    deleteConversations.execute(conversations.toList())
-                    view.clearSelection()
+                    val threadIds = conversations.distinct()
+                    if (threadIds.isNotEmpty()) {
+                        view.hidePendingDeleteConversations(threadIds)
+                        view.clearSelection()
+                        deleteConversations.execute(
+                            threadIds,
+                            onComplete = { view.confirmPendingDeleteConversations(threadIds) },
+                            onError = { error ->
+                                view.restorePendingDeleteConversations(threadIds)
+                                Timber.e(error, "Unable to delete conversations")
+                            }
+                        )
+                    }
                 }
 
         // Archive the conversation (after confirmation, when "Confirm before archiving" is on)

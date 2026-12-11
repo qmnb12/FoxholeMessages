@@ -96,6 +96,7 @@ interface ComposeView : QkView<ComposeState> {
     fun clearSelection()
     fun hidePendingDeleteMessages(messageIds: List<Long>)
     fun restorePendingDeleteMessages(messageIds: List<Long>)
+    fun confirmPendingDeleteMessages(messageIds: List<Long>)
     fun toggleSelectAll()
     fun expandMessages(messageIds: List<Long>, expand: Boolean)
     fun showDetails(details: String)

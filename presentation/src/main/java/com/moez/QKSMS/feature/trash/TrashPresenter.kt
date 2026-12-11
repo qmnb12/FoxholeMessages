@@ -24,6 +24,8 @@ import dev.octoshrimpy.quik.common.base.QkPresenter
 import dev.octoshrimpy.quik.interactor.EmptyTrash
 import dev.octoshrimpy.quik.interactor.RestoreMessages
 import dev.octoshrimpy.quik.repository.MessageRepository
+import io.reactivex.schedulers.Schedulers
+import timber.log.Timber
 import javax.inject.Inject
 
 class TrashPresenter @Inject constructor(
@@ -48,8 +50,15 @@ class TrashPresenter @Inject constructor(
                 .subscribe { messageId -> view.showDeleteForeverDialog(messageId) }
 
         view.confirmDeleteForeverIntent
+                // Permanent delete writes both Realm and the SMS provider. Realm refuses write
+                // transactions on the main thread, so this has to run on an IO thread, and the
+                // error must be surfaced instead of crashing the presenter.
+                .observeOn(Schedulers.io())
                 .autoDisposable(view.scope())
-                .subscribe { messageId -> messageRepo.deleteMessages(listOf(messageId)) }
+                .subscribe(
+                    { messageId -> messageRepo.deleteMessages(listOf(messageId)) },
+                    { error -> Timber.e(error, "Unable to permanently delete message") }
+                )
 
         view.emptyTrashIntent
                 .autoDisposable(view.scope())

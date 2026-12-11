@@ -621,6 +621,10 @@ class ComposeActivity : QkThemedActivity(), ComposeView {
         messageAdapter.restorePendingDelete(messageIds)
     }
 
+    override fun confirmPendingDeleteMessages(messageIds: List<Long>) {
+        messageAdapter.confirmPendingDelete(messageIds)
+    }
+
     override fun toggleSelectAll() {
         messageAdapter.toggleSelectAll()
     }

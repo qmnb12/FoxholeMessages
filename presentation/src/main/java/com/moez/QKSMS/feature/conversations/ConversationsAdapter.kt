@@ -22,6 +22,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.core.text.buildSpannedString
 import androidx.core.view.isVisible
@@ -39,6 +40,9 @@ import dev.octoshrimpy.quik.repository.MessageRepository
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
 import io.reactivex.android.schedulers.AndroidSchedulers
 import io.reactivex.disposables.CompositeDisposable
+import io.realm.OrderedRealmCollection
+import io.realm.RealmChangeListener
+import io.realm.RealmResults
 import javax.inject.Inject
 
 class ConversationsAdapter @Inject constructor(
@@ -50,6 +54,66 @@ class ConversationsAdapter @Inject constructor(
     private val phoneNumberUtils: PhoneNumberUtils
 ) : QkRealmAdapter<Conversation, QkBindingViewHolder<ConversationListItemBinding>>() {
     private val disposables = CompositeDisposable()
+
+    // Optimistically hidden thread ids keep the inbox responsive while the background
+    // soft-delete transaction waits for the current Realm write (a full sync can be running).
+    private val pendingDeleteIds = LinkedHashSet<Long>()
+    private var pendingDeleteObservedResults: RealmResults<Conversation>? = null
+
+    private val pendingDeleteChangeListener =
+        RealmChangeListener<RealmResults<Conversation>> { results ->
+            if (pendingDeleteIds.isNotEmpty()) {
+                val currentIds = HashSet<Long>(results.size)
+                results.forEach { conversation -> currentIds.add(conversation.id) }
+
+                if (pendingDeleteIds.removeAll { id -> id !in currentIds }) {
+                    notifyDataSetChanged()
+                }
+
+                if (pendingDeleteIds.isEmpty()) {
+                    observePendingDeleteResults(null)
+                }
+            }
+        }
+
+    private fun observePendingDeleteResults(results: RealmResults<Conversation>?) {
+        if (pendingDeleteObservedResults === results) return
+
+        pendingDeleteObservedResults?.removeChangeListener(pendingDeleteChangeListener)
+        pendingDeleteObservedResults = results
+
+        if (pendingDeleteIds.isNotEmpty()) {
+            results?.addChangeListener(pendingDeleteChangeListener)
+        } else {
+            pendingDeleteObservedResults = null
+        }
+    }
+
+    override fun updateData(data: OrderedRealmCollection<Conversation>?) {
+        super.updateData(data)
+        observePendingDeleteResults(data as? RealmResults<Conversation>)
+    }
+
+    fun hidePendingDelete(threadIds: Collection<Long>) {
+        if (pendingDeleteIds.addAll(threadIds)) {
+            observePendingDeleteResults(data as? RealmResults<Conversation>)
+            notifyDataSetChanged()
+        }
+    }
+
+    fun restorePendingDelete(threadIds: Collection<Long>) {
+        if (pendingDeleteIds.removeAll(threadIds.toSet())) {
+            if (pendingDeleteIds.isEmpty()) observePendingDeleteResults(null)
+            notifyDataSetChanged()
+        }
+    }
+
+    fun confirmPendingDelete(threadIds: Collection<Long>) {
+        if (pendingDeleteIds.removeAll(threadIds.toSet())) {
+            if (pendingDeleteIds.isEmpty()) observePendingDeleteResults(null)
+            notifyDataSetChanged()
+        }
+    }
 
     var hasScheduledConversation: Set<Long> = emptySet()
         set(value) {
@@ -112,6 +176,9 @@ class ConversationsAdapter @Inject constructor(
     override fun onBindViewHolder(holder: QkBindingViewHolder<ConversationListItemBinding>, position: Int) {
         val conversation = getItem(position) ?: return
         val binding = holder.binding
+
+        holder.itemView.visibility =
+            if (conversation.id in pendingDeleteIds) View.GONE else View.VISIBLE
 
         // If the last message wasn't incoming, then the colour doesn't really matter anyway
         val lastMessage = conversation.lastMessage
