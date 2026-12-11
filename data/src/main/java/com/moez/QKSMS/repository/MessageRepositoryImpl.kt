@@ -599,6 +599,23 @@ open class MessageRepositoryImpl @Inject constructor(
             cursorToMessage.map(Pair(cursor, CursorToMessage.MessageColumns(cursor))).apply {
                 this.sendAsGroup = sendAsGroup
 
+                // Preserve any existing deletedAt from a previously-trashed message with the
+                // same (type, contentId). A provider sync that does insertOrUpdate() can
+                // overwrite deletedAt = null if we don't explicitly carry it forward.
+                val existingMsg = Realm.getDefaultInstance().use { realm ->
+                    realm.where(Message::class.java)
+                        .equalTo("type", type)
+                        .equalTo("contentId", contentId)
+                        .findFirst()
+                }
+                existingMsg?.let { existing ->
+                    // Ensure the message has its id set so insertOrUpdate() updates the
+                    // existing row rather than inserting a new one, and carry forward
+                    // the previously-committed deletedAt so it is not lost.
+                    message.id = existing.id
+                    message.deletedAt = existing.deletedAt
+                }
+
                 if (isMms()) {
                     parts = RealmList<MmsPart>().apply {
                         addAll(

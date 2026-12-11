@@ -867,6 +867,22 @@ inline under each item as they're completed.
    and clear that state from the interactor's completion callback, so a
    slow delete can't look ignored and a no-op delete can't leave rows
    hidden forever.
+   **Delete reliability pass (2.4.14).** Two race conditions that could
+   cause a soft-deleted message's `deletedAt` to be lost during provider
+   sync have been fixed:
+   - `syncProviderMessage()` in `MessageRepositoryImpl.kt` now preserves
+     any existing `deletedAt` from a previously-trashed message with the
+     same `(type, contentId)` before calling `insertOrUpdate()`, so provider
+     data does not overwrite the soft-delete state.
+   - `syncMessage()` in `SyncRepositoryImpl.kt` now re-reads the live
+     message from Realm immediately before `insertOrUpdate()`, and if the
+     live message has `deletedAt != null`, preserves it. This closes the
+     snapshot-to-write window where a concurrent sync could commit
+     `deletedAt = null`.
+   The inbox and compose screens also hide selected rows optimistically
+   and clear that state from the interactor's completion callback, so a
+   slow delete can't look ignored and a no-op delete can't leave rows
+   hidden forever.
 4. **Custom inbox tabs.** Let the user create, rename, delete, and
    reorder tabs, instead of the fixed Personal/Transactions/
    Promotions/Starred set. Requested UX: a "+" at the end of the tab
@@ -1066,7 +1082,7 @@ draft can be discarded.
 ## v2.x — Play Store release, obfuscation, and the traps found along the way
 
 The app is live on Google Play as of the 2.x line. Current shipped
-version is **`versionCode 2263` / `versionName '2.4.2'`**. (2.3.1 was
+version is **`versionCode 2275` / `versionName '2.4.14'`**. (2.3.1 was
 split across two versionCodes: the public GitHub release `v2.3.1`
 carries 2259, and 2260 is the same tree with `minSdk` raised, built as a
 draft for Play — see the minSdk note under Play Console notes.)

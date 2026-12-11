@@ -1,4 +1,12 @@
-[
+  {
+    "versionCode": 2275,
+    "versionName": "2.4.14",
+    "fixed": [
+      "Fix: deleted messages no longer reappear after reopening a conversation when a provider sync commits in the window between the delete write and the live query",
+      "Fix: provider sync (send/receive) no longer overwrites an existing message's deletedAt state",
+      "Fix: incremental sync re-reads the live message from Realm before insertOrUpdate() to preserve any committed deletedAt"
+    ]
+  },
   {
     "versionCode": 2274,
     "versionName": "2.4.13",

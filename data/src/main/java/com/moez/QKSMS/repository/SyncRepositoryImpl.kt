@@ -529,9 +529,31 @@ class SyncRepositoryImpl @Inject constructor(
 
             val columnsMap = CursorToMessage.MessageColumns(cursor)
             cursorToMessage.map(Pair(cursor, columnsMap)).apply {
+                // First, apply the pre-snapshot state (if any) so that brand-new messages
+                // or messages that have always had contentId=0 get the right flags.
                 existingMessageState?.let { (existingId, localState) ->
                     this.id = existingId
                     localState.applyTo(this)
+                }
+
+                // Re-read the message from Realm right before insertOrUpdate() to protect
+                // against a concurrent sync that may have committed deletedAt = null in the
+                // window between the original snapshot read and this write. If the live
+                // message already has deletedAt set (i.e. it was previously soft-deleted),
+                // preserve it so the provider data does not overwrite it.
+                val liveMessage = Realm.getDefaultInstance().use { realm ->
+                    realm.where(Message::class.java)
+                        .equalTo("type", type)
+                        .equalTo("contentId", contentId)
+                        .findFirst()
+                        ?.let { realm.copyFromRealm(it) }
+                }
+                liveMessage?.let { live ->
+                    // Only carry forward deletedAt if the live message has it set;
+                    // otherwise (deletedAt == null) let the provider data take effect.
+                    if (live.deletedAt != null) {
+                        message.deletedAt = live.deletedAt
+                    }
                 }
 
                 if (isMms()) {
