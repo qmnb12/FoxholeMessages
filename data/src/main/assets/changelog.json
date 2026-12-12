@@ -1,6 +1,6 @@
 [
   {
-    "versionCode": 2276,
+    "versionCode": 2277,
     "versionName": "2.4.15",
     "fixed": [
       "A deleted message now stays deleted even if the app is closed immediately after tapping Delete",
