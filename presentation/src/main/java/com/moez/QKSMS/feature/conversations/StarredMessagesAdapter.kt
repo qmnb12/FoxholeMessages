@@ -91,9 +91,9 @@ class StarredMessagesAdapter @Inject constructor(
                 return cached
             }
 
-            val match = contacts.firstOrNull { contact ->
-                contact.numbers.any { phoneNumberUtils.compare(it.address, key) }
-            }
+            // Never pick one of several contacts that share this number: an ambiguous match
+            // would display someone else's name on the message.
+            val match = phoneNumberUtils.findUniqueContact(key, contacts)
             set(key, match)
             return match?.takeIf { it.isValid }
         }

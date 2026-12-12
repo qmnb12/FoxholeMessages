@@ -107,11 +107,9 @@ class ScheduledMessageAdapter @Inject constructor(
 
         override fun get(key: String): Contact? {
             if (super.get(key)?.isValid != true) {
-                set(key, contacts.firstOrNull { contact ->
-                    contact.numbers.any {
-                        phoneNumberUtils.compare(it.address, key)
-                    }
-                })
+                // Ambiguous numbers shared by multiple contacts must resolve to no name rather
+                // than whichever contact happens to sort first.
+                set(key, phoneNumberUtils.findUniqueContact(key, contacts))
             }
             return super.get(key)?.takeIf { it.isValid }
         }
