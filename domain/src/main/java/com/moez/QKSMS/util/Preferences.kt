@@ -89,7 +89,14 @@ class Preferences @Inject constructor(
         const val OTP_RETENTION_1_DAY = 1
         const val OTP_RETENTION_7_DAYS = 7
         const val OTP_RETENTION_30_DAYS = 30
+
+        // Soft deletes are journaled here before the Realm write. If the process dies while
+        // the write is waiting behind a full sync, the next sync replays the journal instead
+        // of letting the provider rebuild restore the message with deletedAt = null.
+        private const val PENDING_TRASH_MESSAGE_IDS = "fh_pendingTrashMessageIds"
     }
+
+    private val pendingTrashLock = Any()
 
     // Internal
     val didSetReferrer = rxPrefs.getBoolean("didSetReferrer", false)
@@ -270,4 +277,46 @@ class Preferences @Inject constructor(
      * name rather than the Tab type itself since Tab lives in the presentation module.
      */
     fun tabTitle(tabName: String): Preference<String> = rxPrefs.getString("tabTitle_$tabName", "")
+
+    /**
+     * Records message ids that the user asked to move to Trash before the Realm transaction
+     * runs. Use [commit] rather than [SharedPreferences.Editor.apply] so the intent is on disk
+     * before the caller returns; the write itself can be stuck behind a long full sync and the
+     * process may be killed first.
+     */
+    fun addPendingTrash(messageIds: Collection<Long>) {
+        if (messageIds.isEmpty()) return
+
+        synchronized(pendingTrashLock) {
+            val pending = sharedPrefs
+                .getStringSet(PENDING_TRASH_MESSAGE_IDS, emptySet())
+                .orEmpty()
+                .toMutableSet()
+
+            messageIds.forEach { id -> pending.add(id.toString()) }
+            sharedPrefs.edit().putStringSet(PENDING_TRASH_MESSAGE_IDS, pending).commit()
+        }
+    }
+
+    fun getPendingTrashMessageIds(): Set<Long> = synchronized(pendingTrashLock) {
+        sharedPrefs
+            .getStringSet(PENDING_TRASH_MESSAGE_IDS, emptySet())
+            .orEmpty()
+            .mapNotNull { id -> id.toLongOrNull() }
+            .toSet()
+    }
+
+    fun clearPendingTrash(messageIds: Collection<Long>) {
+        if (messageIds.isEmpty()) return
+
+        synchronized(pendingTrashLock) {
+            val pending = sharedPrefs
+                .getStringSet(PENDING_TRASH_MESSAGE_IDS, emptySet())
+                .orEmpty()
+                .toMutableSet()
+
+            messageIds.forEach { id -> pending.remove(id.toString()) }
+            sharedPrefs.edit().putStringSet(PENDING_TRASH_MESSAGE_IDS, pending).commit()
+        }
+    }
 }

@@ -25,8 +25,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.provider.Telephony
 import com.f2prateek.rx.preferences2.RxSharedPreferences
+import dev.octoshrimpy.quik.extensions.anyOf
 import dev.octoshrimpy.quik.extensions.forEach
-import dev.octoshrimpy.quik.extensions.insertOrUpdate
 import dev.octoshrimpy.quik.extensions.map
 import dev.octoshrimpy.quik.manager.KeyManager
 import dev.octoshrimpy.quik.mapper.CursorToContact
@@ -45,8 +45,10 @@ import dev.octoshrimpy.quik.model.MmsPart
 import dev.octoshrimpy.quik.model.PhoneNumber
 import dev.octoshrimpy.quik.model.Recipient
 import dev.octoshrimpy.quik.model.SyncLog
+import dev.octoshrimpy.quik.common.util.extensions.now
 import dev.octoshrimpy.quik.interactor.DeduplicateMessages
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
+import dev.octoshrimpy.quik.util.Preferences
 import dev.octoshrimpy.quik.util.tryOrNull
 import io.reactivex.Completable
 import io.reactivex.CompletableEmitter
@@ -54,6 +56,7 @@ import io.reactivex.android.schedulers.AndroidSchedulers
 import io.reactivex.subjects.BehaviorSubject
 import io.reactivex.subjects.Subject
 import io.realm.Realm
+import java.util.concurrent.atomic.AtomicReference
 import io.realm.RealmList
 import io.realm.Sort
 import timber.log.Timber
@@ -76,6 +79,7 @@ class SyncRepositoryImpl @Inject constructor(
     private val phoneNumberUtils: PhoneNumberUtils,
     private val messageRepo: Provider<MessageRepository>,
     private val rxPrefs: RxSharedPreferences,
+    private val prefs: Preferences,
     private val reactions: EmojiReactionRepository,
 ) : SyncRepository {
 
@@ -169,6 +173,11 @@ class SyncRepositoryImpl @Inject constructor(
             finishSync(error)
             return
         }
+
+        // Journal entries applied by the transaction, so they can be cleared only after it
+        // commits. The set itself is read inside the transaction: a restore that clears the
+        // journal while this sync is waiting must not be overwritten from a stale snapshot.
+        val appliedPendingTrashIds = AtomicReference<Set<Long>>(emptySet())
 
         val handlerThread = HandlerThread("RealmSyncThread")
         try {
@@ -330,6 +339,20 @@ class SyncRepositoryImpl @Inject constructor(
                     }
                 }
 
+                // Re-apply journaled soft deletes after the provider rows exist again. Without
+                // this, a delete whose Realm write was lost to process death while waiting
+                // behind a sync would come back with deletedAt = null.
+                val pendingTrashIds = prefs.getPendingTrashMessageIds()
+                if (pendingTrashIds.isNotEmpty()) {
+                    appliedPendingTrashIds.set(pendingTrashIds)
+                    realm.where(Message::class.java)
+                        .anyOf("id", pendingTrashIds.toLongArray())
+                        .findAll()
+                        .forEach { message ->
+                            if (message.deletedAt == null) message.deletedAt = now()
+                        }
+                }
+
                 // Precompute each thread's newest non-trashed message once. Previously the
                 // conversation cursor loop issued one Realm query per conversation.
                 val latestMessagesByThreadId = HashMap<Long, Message>()
@@ -441,6 +464,14 @@ class SyncRepositoryImpl @Inject constructor(
                 }
                 }, {
                     try {
+                        // Everything read inside the committed transaction has been applied,
+                        // so those journal entries can be cleared. A delete that arrived
+                        // mid-sync keeps its own entry and applies after this sync.
+                        prefs.clearPendingTrash(appliedPendingTrashIds.get())
+                    } catch (error: Exception) {
+                        Timber.w(error, "Unable to clear pending trash journal after sync")
+                    }
+                    try {
                         oldBlockedSenders.delete()
                     } catch (error: Exception) {
                         Timber.w(error, "Unable to clear migrated blocked-sender preference")
@@ -499,22 +530,6 @@ class SyncRepositoryImpl @Inject constructor(
             if (syncInProgress) incrementalSyncObservedDuringFullSync = true
         }
 
-        // Check if the message already exists, so we can reuse the id
-        val existingMessageState = Realm.getDefaultInstance().use { realm ->
-            realm.refresh()
-            realm.where(Message::class.java)
-                .equalTo("type", type)
-                .equalTo("contentId", contentId)
-                .or()
-                .beginGroup()
-                .equalTo("id", messageId)
-                .and()
-                .equalTo("contentId", 0L)
-                .endGroup()
-                .findFirst()
-                ?.let { message -> message.id to MessageSyncState.from(message) }
-        }
-
         // The uri might be something like content://mms/inbox/id
         // The box might change though, so we should just use the mms/id uri
         val stableUri = when (type) {
@@ -529,33 +544,6 @@ class SyncRepositoryImpl @Inject constructor(
 
             val columnsMap = CursorToMessage.MessageColumns(cursor)
             cursorToMessage.map(Pair(cursor, columnsMap)).apply {
-                // First, apply the pre-snapshot state (if any) so that brand-new messages
-                // or messages that have always had contentId=0 get the right flags.
-                existingMessageState?.let { (existingId, localState) ->
-                    this.id = existingId
-                    localState.applyTo(this)
-                }
-
-                // Re-read the message from Realm right before insertOrUpdate() to protect
-                // against a concurrent sync that may have committed deletedAt = null in the
-                // window between the original snapshot read and this write. If the live
-                // message already has deletedAt set (i.e. it was previously soft-deleted),
-                // preserve it so the provider data does not overwrite it.
-                val liveMessage = Realm.getDefaultInstance().use { realm ->
-                    realm.where(Message::class.java)
-                        .equalTo("type", type)
-                        .equalTo("contentId", contentId)
-                        .findFirst()
-                        ?.let { realm.copyFromRealm(it) }
-                }
-                liveMessage?.let { live ->
-                    // Only carry forward deletedAt if the live message has it set;
-                    // otherwise (deletedAt == null) let the provider data take effect.
-                    if (live.deletedAt != null) {
-                        message.deletedAt = live.deletedAt
-                    }
-                }
-
                 if (isMms()) {
                     // A null cursor means the provider lookup failed, not that this MMS has no
                     // attachments. Leave the existing Realm message untouched on that failure.
@@ -566,7 +554,43 @@ class SyncRepositoryImpl @Inject constructor(
                 }
 
                 conversationRepo.getOrCreateConversation(threadId)
-                insertOrUpdate()
+
+                // Re-read the existing row inside the same transaction that writes the provider
+                // snapshot. A trash committed after the provider query must win over the
+                // provider data; reading and writing atomically removes the window where
+                // deletedAt could be overwritten with null.
+                val messageToPersist = this
+                Realm.getDefaultInstance().use { realm ->
+                    realm.executeTransaction { transaction ->
+                        transaction.where(Message::class.java)
+                            .equalTo("type", type)
+                            .equalTo("contentId", contentId)
+                            .or()
+                            .beginGroup()
+                            .equalTo("id", messageId)
+                            .and()
+                            .equalTo("contentId", 0L)
+                            .endGroup()
+                            .findFirst()
+                            ?.let { existing ->
+                                messageToPersist.id = existing.id
+                                MessageSyncState.from(existing).applyTo(messageToPersist)
+                            }
+
+                        transaction.insertOrUpdate(messageToPersist)
+
+                        // A journaled delete whose Realm write has not run yet (it may be
+                        // waiting behind a full sync) still has to win here.
+                        if (messageToPersist.id in prefs.getPendingTrashMessageIds()) {
+                            transaction.where(Message::class.java)
+                                .equalTo("id", messageToPersist.id)
+                                .findFirst()
+                                ?.let { persisted ->
+                                    if (persisted.deletedAt == null) persisted.deletedAt = now()
+                                }
+                        }
+                    }
+                }
 
                 val text = getText(false)
                 val parsedReaction = reactions.parseEmojiReaction(text)

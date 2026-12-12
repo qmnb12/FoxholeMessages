@@ -1,10 +1,12 @@
+[
   {
     "versionCode": 2275,
     "versionName": "2.4.14",
     "fixed": [
-      "Fix: deleted messages no longer reappear after reopening a conversation when a provider sync commits in the window between the delete write and the live query",
-      "Fix: provider sync (send/receive) no longer overwrites an existing message's deletedAt state",
-      "Fix: incremental sync re-reads the live message from Realm before insertOrUpdate() to preserve any committed deletedAt"
+      "Deleted messages now stay deleted after closing and reopening the app, even if the app is killed while a background sync is running",
+      "A delete is saved to disk before the database write and replayed after the next sync, so it can no longer be lost while waiting for a long sync to finish",
+      "Provider syncs (full and incremental) can no longer overwrite a trashed message's deleted state",
+      "Restoring or permanently deleting a message now also cancels any pending delete for it"
     ]
   },
   {

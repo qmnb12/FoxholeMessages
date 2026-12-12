@@ -599,23 +599,6 @@ open class MessageRepositoryImpl @Inject constructor(
             cursorToMessage.map(Pair(cursor, CursorToMessage.MessageColumns(cursor))).apply {
                 this.sendAsGroup = sendAsGroup
 
-                // Preserve any existing deletedAt from a previously-trashed message with the
-                // same (type, contentId). A provider sync that does insertOrUpdate() can
-                // overwrite deletedAt = null if we don't explicitly carry it forward.
-                val existingMsg = Realm.getDefaultInstance().use { realm ->
-                    realm.where(Message::class.java)
-                        .equalTo("type", type)
-                        .equalTo("contentId", contentId)
-                        .findFirst()
-                }
-                existingMsg?.let { existing ->
-                    // Ensure the message has its id set so insertOrUpdate() updates the
-                    // existing row rather than inserting a new one, and carry forward
-                    // the previously-committed deletedAt so it is not lost.
-                    message.id = existing.id
-                    message.deletedAt = existing.deletedAt
-                }
-
                 if (isMms()) {
                     parts = RealmList<MmsPart>().apply {
                         addAll(
@@ -626,7 +609,25 @@ open class MessageRepositoryImpl @Inject constructor(
                     }
                 }
 
-                insertOrUpdate()
+                // Read the existing row in the same transaction that writes the provider
+                // snapshot. A soft delete that commits between the provider query and this
+                // write must not be overwritten with deletedAt = null, and reusing the existing
+                // id keeps a provider resync from inserting a duplicate row.
+                val messageToPersist = this
+                Realm.getDefaultInstance().use { realm ->
+                    realm.executeTransaction { transaction ->
+                        transaction.where(Message::class.java)
+                            .equalTo("type", type)
+                            .equalTo("contentId", contentId)
+                            .findFirst()
+                            ?.let { existing ->
+                                messageToPersist.id = existing.id
+                                MessageSyncState.from(existing).applyTo(messageToPersist)
+                            }
+
+                        transaction.insertOrUpdate(messageToPersist)
+                    }
+                }
             }
         }
     }
@@ -1203,7 +1204,12 @@ open class MessageRepositoryImpl @Inject constructor(
             Unit
         }
 
-    override fun deleteMessages(messageIds: Collection<Long>) =
+    override fun deleteMessages(messageIds: Collection<Long>) {
+        if (messageIds.isEmpty()) return
+
+        // Permanent delete also cancels any journal entry left over from an earlier trash.
+        prefs.clearPendingTrash(messageIds)
+
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>(messageIds.size)
 
@@ -1225,8 +1231,17 @@ open class MessageRepositoryImpl @Inject constructor(
 
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
+    }
 
-    override fun trashMessages(messageIds: Collection<Long>) =
+    override fun trashMessages(messageIds: Collection<Long>) {
+        if (messageIds.isEmpty()) return
+
+        // Journal first and commit to disk. The Realm write below can wait behind a full sync;
+        // if the process is killed during that wait, the next full sync replays the journal
+        // instead of letting the provider rebuild restore the message with deletedAt = null.
+        prefs.addPendingTrash(messageIds)
+
+        val matchedIds = mutableListOf<Long>()
         Realm.getDefaultInstance().use { realm ->
             // Query inside the transaction so a concurrent provider sync cannot invalidate
             // pre-fetched rows between the query and the write. beginTransaction advances the
@@ -1235,11 +1250,25 @@ open class MessageRepositoryImpl @Inject constructor(
                 transaction.where(Message::class.java)
                     .anyOf("id", messageIds.toLongArray())
                     .findAll()
-                    .forEach { message -> message.deletedAt = now() }
+                    .forEach { message ->
+                        matchedIds.add(message.id)
+                        if (message.deletedAt == null) message.deletedAt = now()
+                    }
             }
         }
 
-    override fun restoreMessages(messageIds: Collection<Long>) =
+        // Ids that did not match stay journaled so the next full sync can apply them after it
+        // rebuilds the provider rows.
+        prefs.clearPendingTrash(matchedIds)
+    }
+
+    override fun restoreMessages(messageIds: Collection<Long>) {
+        if (messageIds.isEmpty()) return
+
+        // Clear the journal before the Realm write so a sync that runs afterwards cannot
+        // re-trash a message that the user just restored.
+        prefs.clearPendingTrash(messageIds)
+
         Realm.getDefaultInstance().use { realm ->
             realm.executeTransaction { transaction ->
                 transaction.where(Message::class.java)
@@ -1248,6 +1277,7 @@ open class MessageRepositoryImpl @Inject constructor(
                     .forEach { message -> message.deletedAt = null }
             }
         }
+    }
 
     override fun getDeletedMessages(): RealmResults<Message> =
         Realm.getDefaultInstance()
@@ -1256,9 +1286,10 @@ open class MessageRepositoryImpl @Inject constructor(
             .sort("deletedAt", Sort.DESCENDING)
             .findAllAsync()
 
-    override fun purgeTrash(maxAgeDays: Int) =
+    override fun purgeTrash(maxAgeDays: Int) {
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
+            val purgedIds = ArrayList<Long>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1270,6 +1301,7 @@ open class MessageRepositoryImpl @Inject constructor(
                     .findAll()
 
                 messages.forEach { message ->
+                    purgedIds.add(message.id)
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1277,12 +1309,15 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
+            prefs.clearPendingTrash(purgedIds)
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
+    }
 
-    override fun emptyTrash() =
+    override fun emptyTrash() {
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
+            val purgedIds = ArrayList<Long>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1290,6 +1325,7 @@ open class MessageRepositoryImpl @Inject constructor(
                     .findAll()
 
                 messages.forEach { message ->
+                    purgedIds.add(message.id)
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1297,8 +1333,10 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
+            prefs.clearPendingTrash(purgedIds)
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
+    }
 
     override fun getOldMessageCounts(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->

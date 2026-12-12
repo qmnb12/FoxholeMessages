@@ -867,22 +867,24 @@ inline under each item as they're completed.
    and clear that state from the interactor's completion callback, so a
    slow delete can't look ignored and a no-op delete can't leave rows
    hidden forever.
-   **Delete reliability pass (2.4.14).** Two race conditions that could
-   cause a soft-deleted message's `deletedAt` to be lost during provider
-   sync have been fixed:
-   - `syncProviderMessage()` in `MessageRepositoryImpl.kt` now preserves
-     any existing `deletedAt` from a previously-trashed message with the
-     same `(type, contentId)` before calling `insertOrUpdate()`, so provider
-     data does not overwrite the soft-delete state.
-   - `syncMessage()` in `SyncRepositoryImpl.kt` now re-reads the live
-     message from Realm immediately before `insertOrUpdate()`, and if the
-     live message has `deletedAt != null`, preserves it. This closes the
-     snapshot-to-write window where a concurrent sync could commit
-     `deletedAt = null`.
-   The inbox and compose screens also hide selected rows optimistically
-   and clear that state from the interactor's completion callback, so a
-   slow delete can't look ignored and a no-op delete can't leave rows
-   hidden forever.
+   **Delete reliability pass (2.4.14).** The 2.4.13 pass still left two
+   ways for a deleted message to come back:
+   - A full sync holds Realm's write lock for its whole rebuild. A
+     delete issued meanwhile queues behind it, and if Android kills the
+     process first, the delete transaction never runs and the next
+     rebuild restores the message. `trashMessages()` now journals the
+     ids in `SharedPreferences` (synchronously, `commit()`) before the
+     Realm write. Full sync reads that journal before its transaction,
+     re-applies `deletedAt` after re-inserting provider rows, and
+     clears the journal only after the transaction commits.
+     `restoreMessages()`, `deleteMessages()`, `purgeTrash()` and
+     `emptyTrash()` clear the journal for the rows they touch.
+   - `syncProviderMessage()` and `syncMessage()` could still overwrite
+     `deletedAt` with null: both now re-read the existing row *inside*
+     the same Realm transaction that does `insertOrUpdate()`, then
+     apply `MessageSyncState` (which carries `deletedAt`) before the
+     write. The incremental path also checks the pending-trash journal
+     so a delete that has not reached Realm yet still wins.
 4. **Custom inbox tabs.** Let the user create, rename, delete, and
    reorder tabs, instead of the fixed Personal/Transactions/
    Promotions/Starred set. Requested UX: a "+" at the end of the tab
