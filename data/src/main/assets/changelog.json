@@ -6,7 +6,8 @@
       "A deleted message now stays deleted even if the app is closed immediately after tapping Delete",
       "The delete is saved to disk as soon as you confirm it, not later in the background, and is re-applied when the app starts",
       "Deleting a message also hides duplicate copies of the same provider message",
-      "Deleting a whole conversation uses the same durable delete journal"
+      "Deleting a whole conversation uses the same durable delete journal",
+      "Contact names no longer get mixed up between conversations after a device transfer or a duplicated contacts-provider lookup key"
     ]
   },
   {

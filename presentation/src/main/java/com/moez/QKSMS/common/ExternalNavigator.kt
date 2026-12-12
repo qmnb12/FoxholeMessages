@@ -21,6 +21,7 @@ package dev.octoshrimpy.quik.common
 import android.app.Activity
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -31,6 +32,7 @@ import android.provider.Telephony
 import androidx.core.net.toUri
 import dev.octoshrimpy.quik.manager.BillingManager
 import dev.octoshrimpy.quik.manager.PermissionManager
+import dev.octoshrimpy.quik.model.Contact
 import javax.inject.Inject
 import dev.octoshrimpy.quik.feature.notificationprefs.NotificationPrefsActivity
 import dev.octoshrimpy.quik.manager.NotificationManager
@@ -116,9 +118,17 @@ class ExternalNavigator @Inject constructor(
     }
 
     fun showContact(lookupKey: String) {
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setData(Uri.withAppendedPath(ContactsContract.Contacts.CONTENT_LOOKUP_URI, lookupKey))
+        if (lookupKey.isBlank()) return
 
+        // Contacts whose provider lookup key was blank/duplicated are stored under a synthetic
+        // key. Open those by contact id instead of building an invalid lookup URI.
+        val uri = Contact.contactIdFromLookupKey(lookupKey)
+            ?.let { contactId ->
+                ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId)
+            }
+            ?: Uri.withAppendedPath(ContactsContract.Contacts.CONTENT_LOOKUP_URI, lookupKey)
+
+        val intent = Intent(Intent.ACTION_VIEW).setData(uri)
         startActivityExternal(intent)
     }
 

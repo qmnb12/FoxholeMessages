@@ -43,7 +43,8 @@ class CursorToContactImpl @Inject constructor(
                 Phone.DISPLAY_NAME,
                 Phone.PHOTO_URI,
                 Phone.STARRED,
-                Phone.CONTACT_LAST_UPDATED_TIMESTAMP
+                Phone.CONTACT_LAST_UPDATED_TIMESTAMP,
+                Phone.CONTACT_ID
         )
 
         const val COLUMN_ID = 0
@@ -56,10 +57,13 @@ class CursorToContactImpl @Inject constructor(
         const val COLUMN_PHOTO_URI = 7
         const val COLUMN_STARRED = 8
         const val CONTACT_LAST_UPDATED = 9
+        const val COLUMN_CONTACT_ID = 10
     }
 
     override fun map(from: Cursor) = Contact().apply {
-        lookupKey = from.getString(COLUMN_LOOKUP_KEY)
+        contactId = from.getLong(COLUMN_CONTACT_ID)
+        // A missing/non-string lookup key must stay non-null; grouping no longer relies on it.
+        lookupKey = from.getString(COLUMN_LOOKUP_KEY) ?: ""
         name = from.getString(COLUMN_DISPLAY_NAME) ?: ""
         photoUri = from.getString(COLUMN_PHOTO_URI)
         numbers.add(PhoneNumber(

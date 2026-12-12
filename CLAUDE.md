@@ -906,6 +906,27 @@ inline under each item as they're completed.
      `deletedAt` schema type, duplicate groups) to
      `Downloads/FoxholeMessages-diag-*.log`, so a remaining failure
      can be diagnosed without root or adb.
+   **Contact identity pass (2.4.15).** Contact names could appear on the
+   wrong conversations after an Android device transfer. The contacts
+   provider can return a blank or shared `LOOKUP_KEY` for unrelated
+   contacts; `SyncRepositoryImpl.getContacts()` grouped provider rows by
+   that value and `Contact.lookupKey` is the Realm primary key, so every
+   one of those contacts collapsed into a single object that owned all of
+   their numbers — and that one name resolved for every recipient.
+   Contacts are now grouped by `CONTACT_ID` (added to
+   `CursorToContactImpl`'s projection), and each contact gets a
+   guaranteed-unique key from `ContactKeyAssigner`: a real lookup key is
+   kept when it is non-blank and unique in the batch, otherwise a
+   synthetic `foxhole-contact:<contactId>` key is stored. Contacts with
+   synthetic keys are opened by contact id
+   (`ExternalNavigator.showContact`, `Contact.getContactUri`) instead of
+   an invalid lookup URI, contact-group members are matched by
+   `CONTACT_ID` first, and recipients are still rebound only through the
+   unique-match-only `ContactMatcher`. `MainViewModel` runs one
+   `syncContacts()` repair on existing installs (`Preferences.
+   contactSyncVersion`) so caches merged by an older build heal on the
+   first launch after upgrading. `ContactKeyAssignerTest` covers blank,
+   duplicated, and synthetic-looking real keys.
 4. **Custom inbox tabs.** Let the user create, rename, delete, and
    reorder tabs, instead of the fixed Personal/Transactions/
    Promotions/Starred set. Requested UX: a "+" at the end of the tab

@@ -113,6 +113,9 @@ class Preferences @Inject constructor(
     val canUseSubId = rxPrefs.getBoolean("canUseSubId", true)
     val version = rxPrefs.getInteger("version", context.versionCode)
     val changelogVersion = rxPrefs.getInteger("changelogVersion", context.versionCode)
+
+    // Highest contact-cache repair version this install has completed. See MainViewModel.
+    val contactSyncVersion = rxPrefs.getInteger("contactSyncVersion", 0)
     val hasAskedForNotificationPermission = rxPrefs.getBoolean("hasAskedForNotificationPermission", false)
     val backupDirectory = rxPrefs.getObject("backupDirectory", Uri.EMPTY, UriPreferenceConverter())
     @Deprecated("This should only be accessed when migrating to @blockingManager")

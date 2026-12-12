@@ -110,9 +110,15 @@ class MainViewModel @Inject constructor(
     companion object {
         // Bump to re-run the emoji reaction reparse once on every device's next launch
         private const val EMOJI_REPARSE_VERSION = 4
+
+        // Bump to rebuild the contact cache once on existing installs after identity changes.
+        // Version 1 is the CONTACT_ID-based rebuild that heals contacts merged by a broken
+        // LOOKUP_KEY after an Android device transfer.
+        private const val CONTACT_SYNC_VERSION = 1
     }
 
     private var lastArchivedThreadIds = listOf<Long>(0)
+    @Volatile private var contactRepairStarted = false
 
     init {
         refreshTabUnreadCounts()
@@ -185,6 +191,12 @@ class MainViewModel @Inject constructor(
             syncMessages.execute(Unit)
         }
 
+        // Older releases grouped contact-provider rows by LOOKUP_KEY. On some device transfers
+        // that key is blank or shared, which merged unrelated contacts into one object that
+        // owned every number and named every conversation the same. Rebuild the cache once so
+        // existing installs heal without waiting for the user to edit a contact.
+        rebuildContactsIfNeeded()
+
         // This is only used when we update to a version that newly supports emoji reactions.
         // Keep the owner Realm open until its async transaction callback runs, then close it on
         // the same thread that created it.
@@ -247,6 +259,31 @@ class MainViewModel @Inject constructor(
 
         ratingManager.addSession()
         markAllSeen.execute(Unit)
+    }
+
+    /**
+     * Rebuilds the contact cache once per [CONTACT_SYNC_VERSION]. The sync itself updates every
+     * recipient's contact link, so a successful run also refreshes all conversation names.
+     */
+    @Synchronized
+    private fun rebuildContactsIfNeeded() {
+        if (contactRepairStarted) return
+        if (!permissionManager.hasContacts()) return
+        if (prefs.contactSyncVersion.get() >= CONTACT_SYNC_VERSION) return
+
+        contactRepairStarted = true
+        syncContacts.execute(
+            Unit,
+            onComplete = {
+                prefs.contactSyncVersion.set(CONTACT_SYNC_VERSION)
+                contactRepairStarted = false
+                Timber.i("Contact cache rebuilt for identity repair")
+            },
+            onError = { error ->
+                contactRepairStarted = false
+                Timber.w(error, "Contact identity repair failed")
+            }
+        )
     }
 
     override fun bindView(view: MainView) {
@@ -332,7 +369,10 @@ class MainViewModel @Inject constructor(
             .skip(1)
             .filter { hasAllPermissions -> hasAllPermissions }
             .autoDisposable(view.scope())
-            .subscribe { syncMessages.execute(Unit) }
+            .subscribe {
+                syncMessages.execute(Unit)
+                rebuildContactsIfNeeded()
+            }
 
         // Launch screen from intent
         view.onNewIntentIntent

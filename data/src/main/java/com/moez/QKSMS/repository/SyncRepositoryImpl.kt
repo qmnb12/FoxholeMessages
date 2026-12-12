@@ -687,31 +687,75 @@ class SyncRepositoryImpl @Inject constructor(
             ?: throw IllegalStateException("Contacts provider cursor unavailable")
 
         return contactsCursor.use { cursor ->
-            cursor.map(cursorToContact::map)
-                .groupBy { contact -> contact.lookupKey }
-                .map { contacts ->
-                    // Some providers expose duplicate phone-number rows for linked accounts.
-                    val uniqueNumbers = mutableListOf<PhoneNumber>()
-                    contacts.value
-                        .flatMap { it.numbers }
-                        .forEach { number ->
-                            number.isDefault = number.id in defaultNumberIds
-                            val duplicate = uniqueNumbers.find { other ->
-                                phoneNumberUtils.compare(number.address, other.address)
-                            }
+            val rows = cursor.map(cursorToContact::map)
 
-                            if (duplicate == null) {
-                                uniqueNumbers += number
-                            } else if (!duplicate.isDefault && number.isDefault) {
-                                duplicate.isDefault = true
-                            }
+            // Group by the provider's contact id, not LOOKUP_KEY. LOOKUP_KEY can be blank or
+            // shared by unrelated contacts after some Android device transfers; grouping by it
+            // merged those contacts into one object with every number, so one contact's name
+            // appeared on every conversation. CONTACT_ID stays unique per provider contact.
+            val rowsByContactId = LinkedHashMap<Long, MutableList<Contact>>()
+            rows.forEachIndexed { index, contact ->
+                // Fall back to a unique negative id if a malformed cursor omits CONTACT_ID, so
+                // one bad row can never be merged into an unrelated contact.
+                val contactId = contact.contactId.takeIf { id -> id > 0 } ?: -(index + 1L)
+                rowsByContactId.getOrPut(contactId) { ArrayList() }.add(contact)
+            }
+
+            // Prefer a real LOOKUP_KEY when it is non-blank and unique in this batch. Otherwise
+            // store a synthetic id-based key so Realm's primary key cannot collapse contacts.
+            val contactIds = rowsByContactId.keys.toList()
+            val rawLookupKeys = rowsByContactId.values.map { contacts ->
+                contacts.asSequence()
+                    .mapNotNull { contact -> contact.lookupKey.takeIf { it.isNotBlank() } }
+                    .firstOrNull()
+            }
+            val uniqueLookupKeys = ContactKeyAssigner.assign(contactIds, rawLookupKeys)
+            val lookupKeyCounts = rawLookupKeys
+                .filterNotNull()
+                .groupingBy { key -> key }
+                .eachCount()
+
+            val mergedContacts = contactIds.mapIndexed { index, contactId ->
+                val contacts = rowsByContactId.getValue(contactId)
+
+                // Some providers expose duplicate phone-number rows for linked accounts.
+                val uniqueNumbers = mutableListOf<PhoneNumber>()
+                contacts
+                    .flatMap { it.numbers }
+                    .forEach { number ->
+                        number.isDefault = number.id in defaultNumberIds
+                        val duplicate = uniqueNumbers.find { other ->
+                            phoneNumberUtils.compare(number.address, other.address)
                         }
 
-                    contacts.value.first().apply {
-                        numbers.clear()
-                        numbers.addAll(uniqueNumbers)
+                        if (duplicate == null) {
+                            uniqueNumbers += number
+                        } else if (!duplicate.isDefault && number.isDefault) {
+                            duplicate.isDefault = true
+                        }
                     }
+
+                contacts.first().apply {
+                    this.contactId = contactId
+                    lookupKey = uniqueLookupKeys[index]
+                    numbers.clear()
+                    numbers.addAll(uniqueNumbers)
                 }
+            }
+
+            DiagLog.log(
+                context,
+                "contacts",
+                "rows=${rows.size} contacts=${mergedContacts.size} " +
+                        "blankKeys=${rawLookupKeys.count { key -> key.isNullOrBlank() }} " +
+                        "duplicateKeys=${lookupKeyCounts.values.count { count -> count > 1 }} " +
+                        "syntheticKeys=${mergedContacts.count { contact ->
+                            contact.lookupKey.startsWith(Contact.SYNTHETIC_LOOKUP_KEY_PREFIX)
+                        }} " +
+                        "maxNumbers=${mergedContacts.maxOfOrNull { contact -> contact.numbers.size } ?: 0}"
+            )
+
+            mergedContacts
         }
     }
 
@@ -729,6 +773,9 @@ class SyncRepositoryImpl @Inject constructor(
         }
 
         // Index both sides once instead of scanning every member and contact for every group.
+        val contactsById = contacts
+            .filter { contact -> contact.contactId > 0 }
+            .associateBy { contact -> contact.contactId }
         val contactsByLookupKey = contacts.associateBy { contact -> contact.lookupKey }
         val membersByGroupId = groupMembers.groupBy { member -> member.groupId }
 
@@ -736,7 +783,10 @@ class SyncRepositoryImpl @Inject constructor(
             group.contacts.addAll(
                 membersByGroupId[group.id]
                     .orEmpty()
-                    .mapNotNull { member -> contactsByLookupKey[member.lookupKey] }
+                    .mapNotNull { member ->
+                        contactsById[member.contactId] ?: contactsByLookupKey[member.lookupKey]
+                    }
+                    .distinctBy { contact -> contact.lookupKey }
             )
         }
 

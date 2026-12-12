@@ -1,9 +1,11 @@
 package dev.octoshrimpy.quik.common.util.extensions
 
 import android.annotation.TargetApi
+import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Path
+import android.net.Uri
 import android.provider.ContactsContract
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
@@ -21,10 +23,19 @@ import androidx.core.widget.TextViewCompat
 import dev.octoshrimpy.quik.R
 import dev.octoshrimpy.quik.common.util.Colors
 import dev.octoshrimpy.quik.common.widget.QkTextView
+import dev.octoshrimpy.quik.model.Contact
 import dev.octoshrimpy.quik.model.Recipient
 import dev.octoshrimpy.quik.util.GlideApp
 import dev.octoshrimpy.quik.util.tryOrNull
 import timber.log.Timber
+
+/**
+ * A contact's provider URI. Contacts with an unusable provider lookup key are stored under a
+ * synthetic id-based key and have to be opened by contact id.
+ */
+fun Contact.getContactUri(): Uri = Contact.contactIdFromLookupKey(lookupKey)
+    ?.let { contactId -> ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId) }
+    ?: Uri.withAppendedPath(ContactsContract.Contacts.CONTENT_LOOKUP_URI, lookupKey)
 
 
 fun Recipient.getThemedIcon(context: Context, theme: Colors.Theme, width: Int, height: Int): IconCompat {
@@ -127,7 +138,7 @@ fun Person.Builder.fromRecipient(
     setIcon(recipient.getThemedIcon(context, colors.theme(recipient), 512, 512))
 
     recipient.contact
-        ?.let { contact -> "${ContactsContract.Contacts.CONTENT_LOOKUP_URI}/${contact.lookupKey}" }
+        ?.let { contact -> contact.getContactUri().toString() }
         ?.let(this::setUri)
 
     setKey(recipient.address)

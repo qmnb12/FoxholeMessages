@@ -22,7 +22,11 @@ import android.database.Cursor
 
 interface CursorToContactGroupMember : Mapper<Cursor, CursorToContactGroupMember.GroupMember> {
 
-    data class GroupMember(val lookupKey: String, val groupId: Long)
+    data class GroupMember(
+        val lookupKey: String,
+        val groupId: Long,
+        val contactId: Long = 0
+    )
 
     fun getGroupMembersCursor(): Cursor?
 
