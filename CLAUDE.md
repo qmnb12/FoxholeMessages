@@ -885,6 +885,27 @@ inline under each item as they're completed.
      apply `MessageSyncState` (which carries `deletedAt`) before the
      write. The incremental path also checks the pending-trash journal
      so a delete that has not reached Realm yet still wins.
+   **Delete reliability pass (2.4.15).** 2.4.14 still cleared the
+   journal as soon as the trash write committed, so one later sync
+   could resurrect the message with nothing left to replay. The
+   journal is now a durable trash registry instead:
+   - It is written synchronously from the Compose delete confirmation
+     (`journalPendingTrash()`, before the optimistic hide) and again
+     inside `trashMessages()`; entries stay until the message is
+     restored, permanently deleted, purged, or the trash is emptied.
+   - Entries carry both local ids and provider identities
+     (`type:contentId`). Identities survive a full Realm rebuild, and
+     deleting one bubble now also trashes every duplicate row with the
+     same identity (old builds could insert a fresh row per provider
+     update). Full sync, incremental sync, app startup, and
+     conversation deletion all re-apply the registry.
+   - Restore clears the registry inside the restore transaction, so a
+     process death after restoring cannot cause startup to trash the
+     message again.
+   - Debug builds also write short diagnostic lines (ids, counts,
+     `deletedAt` schema type, duplicate groups) to
+     `Downloads/FoxholeMessages-diag-*.log`, so a remaining failure
+     can be diagnosed without root or adb.
 4. **Custom inbox tabs.** Let the user create, rename, delete, and
    reorder tabs, instead of the fixed Personal/Transactions/
    Promotions/Starred set. Requested UX: a "+" at the end of the tab
@@ -1084,7 +1105,7 @@ draft can be discarded.
 ## v2.x — Play Store release, obfuscation, and the traps found along the way
 
 The app is live on Google Play as of the 2.x line. Current shipped
-version is **`versionCode 2275` / `versionName '2.4.14'`**. (2.3.1 was
+version is **`versionCode 2276` / `versionName '2.4.15'`**. (2.3.1 was
 split across two versionCodes: the public GitHub release `v2.3.1`
 carries 2259, and 2260 is the same tree with `minSdk` raised, built as a
 draft for Play — see the minSdk note under Play Console notes.)

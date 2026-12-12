@@ -20,6 +20,7 @@ package dev.octoshrimpy.quik.repository
 
 import android.content.ContentResolver
 import android.content.ContentUris
+import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
@@ -47,6 +48,7 @@ import dev.octoshrimpy.quik.model.Recipient
 import dev.octoshrimpy.quik.model.SyncLog
 import dev.octoshrimpy.quik.common.util.extensions.now
 import dev.octoshrimpy.quik.interactor.DeduplicateMessages
+import dev.octoshrimpy.quik.util.DiagLog
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
 import dev.octoshrimpy.quik.util.Preferences
 import dev.octoshrimpy.quik.util.tryOrNull
@@ -56,7 +58,6 @@ import io.reactivex.android.schedulers.AndroidSchedulers
 import io.reactivex.subjects.BehaviorSubject
 import io.reactivex.subjects.Subject
 import io.realm.Realm
-import java.util.concurrent.atomic.AtomicReference
 import io.realm.RealmList
 import io.realm.Sort
 import timber.log.Timber
@@ -66,6 +67,7 @@ import javax.inject.Singleton
 
 @Singleton
 class SyncRepositoryImpl @Inject constructor(
+    private val context: Context,
     private val contentResolver: ContentResolver,
     private val conversationRepo: ConversationRepository,
     private val cursorToConversation: CursorToConversation,
@@ -173,11 +175,6 @@ class SyncRepositoryImpl @Inject constructor(
             finishSync(error)
             return
         }
-
-        // Journal entries applied by the transaction, so they can be cleared only after it
-        // commits. The set itself is read inside the transaction: a restore that clears the
-        // journal while this sync is waiting must not be overwritten from a stale snapshot.
-        val appliedPendingTrashIds = AtomicReference<Set<Long>>(emptySet())
 
         val handlerThread = HandlerThread("RealmSyncThread")
         try {
@@ -339,18 +336,46 @@ class SyncRepositoryImpl @Inject constructor(
                     }
                 }
 
-                // Re-apply journaled soft deletes after the provider rows exist again. Without
-                // this, a delete whose Realm write was lost to process death while waiting
-                // behind a sync would come back with deletedAt = null.
+                // Re-apply the durable trash journal after the provider rows exist again. The
+                // ids cover a delete whose Realm write was lost to process death; the provider
+                // identities cover a row that was rebuilt (or existed as a duplicate) and no
+                // longer has the same local id. Journal entries are not cleared here: they keep
+                // protecting the message from every later provider snapshot.
                 val pendingTrashIds = prefs.getPendingTrashMessageIds()
-                if (pendingTrashIds.isNotEmpty()) {
-                    appliedPendingTrashIds.set(pendingTrashIds)
-                    realm.where(Message::class.java)
-                        .anyOf("id", pendingTrashIds.toLongArray())
-                        .findAll()
-                        .forEach { message ->
-                            if (message.deletedAt == null) message.deletedAt = now()
+                val pendingTrashIdentities = prefs.getPendingTrashIdentities()
+                if (pendingTrashIds.isNotEmpty() || pendingTrashIdentities.isNotEmpty()) {
+                    val toTrash = LinkedHashMap<Long, Message>()
+
+                    if (pendingTrashIds.isNotEmpty()) {
+                        realm.where(Message::class.java)
+                            .anyOf("id", pendingTrashIds.toLongArray())
+                            .findAll()
+                            .forEach { message -> toTrash[message.id] = message }
+                    }
+
+                    pendingTrashIdentities.forEach { identity ->
+                        val separator = identity.indexOf(':')
+                        if (separator > 0) {
+                            val contentId = identity.substring(separator + 1).toLongOrNull()
+                            if (contentId != null) {
+                                realm.where(Message::class.java)
+                                    .equalTo("type", identity.substring(0, separator))
+                                    .equalTo("contentId", contentId)
+                                    .findAll()
+                                    .forEach { message -> toTrash[message.id] = message }
+                            }
                         }
+                    }
+
+                    toTrash.values.forEach { message ->
+                        if (message.deletedAt == null) message.deletedAt = now()
+                    }
+                    DiagLog.log(
+                        context,
+                        "sync-journal",
+                        "ids=${pendingTrashIds.size} identities=${pendingTrashIdentities.size} " +
+                                "applied=${toTrash.size}"
+                    )
                 }
 
                 // Precompute each thread's newest non-trashed message once. Previously the
@@ -464,14 +489,6 @@ class SyncRepositoryImpl @Inject constructor(
                 }
                 }, {
                     try {
-                        // Everything read inside the committed transaction has been applied,
-                        // so those journal entries can be cleared. A delete that arrived
-                        // mid-sync keeps its own entry and applies after this sync.
-                        prefs.clearPendingTrash(appliedPendingTrashIds.get())
-                    } catch (error: Exception) {
-                        Timber.w(error, "Unable to clear pending trash journal after sync")
-                    }
-                    try {
                         oldBlockedSenders.delete()
                     } catch (error: Exception) {
                         Timber.w(error, "Unable to clear migrated blocked-sender preference")
@@ -580,8 +597,13 @@ class SyncRepositoryImpl @Inject constructor(
                         transaction.insertOrUpdate(messageToPersist)
 
                         // A journaled delete whose Realm write has not run yet (it may be
-                        // waiting behind a full sync) still has to win here.
-                        if (messageToPersist.id in prefs.getPendingTrashMessageIds()) {
+                        // waiting behind a full sync), or a row that was rebuilt with a new
+                        // id, still has to win here.
+                        val journaled = messageToPersist.id in prefs.getPendingTrashMessageIds() ||
+                                messageToPersist.trashIdentity?.let { identity ->
+                                    identity in prefs.getPendingTrashIdentities()
+                                } == true
+                        if (journaled) {
                             transaction.where(Message::class.java)
                                 .equalTo("id", messageToPersist.id)
                                 .findFirst()

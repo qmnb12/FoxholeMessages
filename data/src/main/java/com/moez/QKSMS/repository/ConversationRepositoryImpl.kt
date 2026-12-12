@@ -32,7 +32,9 @@ import dev.octoshrimpy.quik.model.Conversation
 import dev.octoshrimpy.quik.model.Message
 import dev.octoshrimpy.quik.model.Recipient
 import dev.octoshrimpy.quik.model.SearchResult
+import dev.octoshrimpy.quik.util.DiagLog
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
+import dev.octoshrimpy.quik.util.Preferences
 import dev.octoshrimpy.quik.util.tryOrNull
 import io.reactivex.Completable
 import io.reactivex.Observable
@@ -51,7 +53,8 @@ class ConversationRepositoryImpl @Inject constructor(
     private val conversationFilter: ConversationFilter,
     private val cursorToConversation: CursorToConversation,
     private val cursorToRecipient: CursorToRecipient,
-    private val phoneNumberUtils: PhoneNumberUtils
+    private val phoneNumberUtils: PhoneNumberUtils,
+    private val prefs: Preferences
 ) : ConversationRepository {
     private fun getConversationsBase(
         realm: Realm,
@@ -501,6 +504,9 @@ class ConversationRepositoryImpl @Inject constructor(
     // hide it from every list; restoring any of its messages naturally brings it back via
     // updateConversations() recomputing lastMessage.
     override fun deleteConversations(vararg threadIds: Long) {
+        val trashedIds = LinkedHashSet<Long>()
+        val trashedIdentities = LinkedHashSet<String>()
+
         Realm.getDefaultInstance().use { realm ->
             // Run the queries inside the write transaction. beginTransaction advances this
             // (possibly cached background-thread) instance to the latest version first, so a
@@ -510,19 +516,38 @@ class ConversationRepositoryImpl @Inject constructor(
                 val conversations = transaction.where(Conversation::class.java)
                     .anyOf("id", threadIds)
                     .findAll()
+                // Include rows that were already in Trash: a full provider rebuild would
+                // otherwise be able to restore them together with the rest of the conversation.
                 val messages = transaction.where(Message::class.java)
                     .anyOf("threadId", threadIds)
-                    .isNull("deletedAt")
                     .findAll()
 
-                messages.forEach { message -> message.deletedAt = now() }
+                messages.forEach { message ->
+                    trashedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> trashedIdentities.add(identity) }
+                    if (message.deletedAt == null) message.deletedAt = now()
+                }
                 conversations.forEach { conversation ->
                     conversation.lastMessage = null
                     conversation.draft = ""
                     conversation.draftDate = 0
                 }
+
+                // Keep these journaled until the message is restored or purged, so a later
+                // provider rebuild cannot bring the whole conversation back. Committing the
+                // journal before the Realm transaction finishes also covers process death
+                // during the write.
+                prefs.addPendingTrash(trashedIds)
+                prefs.addPendingTrashIdentities(trashedIdentities)
             }
         }
+
+        DiagLog.log(
+            context,
+            "trash-conversations",
+            "threads=${threadIds.toList()} ids=${trashedIds.size} " +
+                    "identities=${trashedIdentities.size}"
+        )
     }
 
     // Message sorting: conversations bucket into a Tab by their (possibly overridden) category.

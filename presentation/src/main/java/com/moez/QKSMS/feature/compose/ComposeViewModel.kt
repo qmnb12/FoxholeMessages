@@ -76,6 +76,7 @@ import dev.octoshrimpy.quik.repository.ConversationRepository
 import dev.octoshrimpy.quik.repository.MessageRepository
 import dev.octoshrimpy.quik.repository.ScheduledMessageRepository
 import dev.octoshrimpy.quik.util.ActiveSubscriptionObservable
+import dev.octoshrimpy.quik.util.DiagLog
 import dev.octoshrimpy.quik.util.FileUtils
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
 import dev.octoshrimpy.quik.util.Preferences
@@ -1445,6 +1446,18 @@ class ComposeViewModel @Inject constructor(
             .filter { (messageIds, _) -> messageIds.isNotEmpty() }
             .autoDisposable(view.scope())
             .subscribe { (messageIds, threadId) ->
+                // Write the durable journal here, synchronously, before the bubbles are
+                // optimistically hidden. The background delete below can be delayed behind a
+                // full sync and the process can be killed first; without this commit the user
+                // sees a deleted message that was never persisted anywhere. The repository
+                // also journals provider identities, which survive a rebuilt database.
+                val journal = messageRepo.journalPendingTrash(messageIds)
+                DiagLog.log(
+                    context,
+                    "delete-confirm",
+                    "thread=$threadId ids=$messageIds identities=${journal.identities}"
+                )
+
                 view.hidePendingDeleteMessages(messageIds)
                 view.clearSelection()
                 deleteMessages.execute(
@@ -1456,6 +1469,10 @@ class ComposeViewModel @Inject constructor(
                         view.confirmPendingDeleteMessages(messageIds)
                     },
                     onError = { error ->
+                        // DeleteMessages only emits an error if the trash write itself failed,
+                        // so the journal entries added above are safe to cancel.
+                        prefs.clearPendingTrash(journal.messageIds)
+                        prefs.clearPendingTrashIdentities(journal.identities)
                         view.restorePendingDeleteMessages(messageIds)
                         Timber.e(error, "Unable to move selected messages to Trash")
                     }

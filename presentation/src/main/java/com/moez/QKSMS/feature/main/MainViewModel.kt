@@ -659,12 +659,20 @@ class MainViewModel @Inject constructor(
                 .subscribe { conversations ->
                     val threadIds = conversations.distinct()
                     if (threadIds.isNotEmpty()) {
+                        // Journal the conversation's messages before hiding it, exactly like a
+                        // single-message delete. The Realm write can wait behind a full sync;
+                        // without this commit a process death in that window brings the whole
+                        // conversation back.
+                        val journal = messageRepo.journalPendingTrashThreads(threadIds)
+
                         view.hidePendingDeleteConversations(threadIds)
                         view.clearSelection()
                         deleteConversations.execute(
                             threadIds,
                             onComplete = { view.confirmPendingDeleteConversations(threadIds) },
                             onError = { error ->
+                                prefs.clearPendingTrash(journal.messageIds)
+                                prefs.clearPendingTrashIdentities(journal.identities)
                                 view.restorePendingDeleteConversations(threadIds)
                                 Timber.e(error, "Unable to delete conversations")
                             }

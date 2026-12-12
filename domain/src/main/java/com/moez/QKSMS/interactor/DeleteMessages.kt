@@ -22,6 +22,7 @@ import dev.octoshrimpy.quik.manager.NotificationManager
 import dev.octoshrimpy.quik.repository.ConversationRepository
 import dev.octoshrimpy.quik.repository.MessageRepository
 import io.reactivex.Flowable
+import timber.log.Timber
 import javax.inject.Inject
 
 // Soft-deletes (trashes) messages rather than removing them outright - see PurgeTrashService
@@ -38,13 +39,27 @@ class DeleteMessages @Inject constructor(
     override fun buildObservable(params: Params): Flowable<*> {
         return Flowable.just(params.messageIds)
             .doOnNext { messageIds ->
+                // Only this call decides whether the delete succeeded. Once the messages are
+                // trashed, a notification/conversation refresh failure must not report the
+                // delete as failed: the UI would restore the bubbles even though the durable
+                // trash journal is already protecting them.
                 messageRepo.trashMessages(messageIds)
 
-                conversationRepo.updateConversations(listOf(params.threadId))
+                try {
+                    conversationRepo.updateConversations(listOf(params.threadId))
+                } catch (error: Exception) {
+                    Timber.e(error, "Unable to refresh conversation after trashing messages")
+                }
 
-                notificationManager.update(params.threadId)
+                try {
+                    notificationManager.update(params.threadId)
+                } catch (error: Exception) {
+                    Timber.e(error, "Unable to refresh notification after trashing messages")
+                }
             }
-            .flatMap { updateBadge.buildObservable(Unit) } // Update the badge
+            // The messages are already durably trashed. A badge refresh failure must not
+            // travel back to the UI as a failed delete and un-hide them.
+            .flatMap { updateBadge.buildObservable(Unit).onErrorResumeNext(Flowable.empty()) }
     }
 
 }

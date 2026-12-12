@@ -32,6 +32,9 @@ interface MessageRepository {
         data class Running(val max: Int, val progress: Int, val indeterminate: Boolean) : DeduplicationProgress()
     }
 
+    /** The exact journal entries a caller can cancel if the delete it just requested fails. */
+    data class TrashJournal(val messageIds: Set<Long>, val identities: Set<String>)
+
     sealed class DeduplicationResult {
         object Success : DeduplicationResult()
         object NoDuplicates : DeduplicationResult()
@@ -134,6 +137,22 @@ interface MessageRepository {
     fun deleteMessages(messageIds: Collection<Long>)
 
     fun trashMessages(messageIds: Collection<Long>)
+
+    /**
+     * Synchronously records a delete before the Realm write can run. Returns the exact entries
+     * that were journaled, so a failed delete can cancel them again.
+     */
+    fun journalPendingTrash(messageIds: Collection<Long>): TrashJournal
+
+    /** Same as [journalPendingTrash], for every message currently in the given conversations. */
+    fun journalPendingTrashThreads(threadIds: Collection<Long>): TrashJournal
+
+    /**
+     * Re-applies durable trash journal entries to rows that already exist and returns the
+     * affected thread ids. Called at process start: the delete that hid a bubble may never
+     * have reached Realm if the process was killed first.
+     */
+    fun replayPendingTrash(): Set<Long>
 
     fun restoreMessages(messageIds: Collection<Long>)
 

@@ -93,6 +93,11 @@ open class Message : RealmObject() {
     // within the retention window - see PurgeTrashService.
     var deletedAt: Long? = null
 
+    // Provider identity of this message. Unlike Message.id this survives a full provider
+    // rebuild, so a trashed message can be recognized again even if the row is re-inserted.
+    val trashIdentity: String?
+        get() = if (contentId == 0L) null else "$type:$contentId"
+
     fun getUri(): Uri {
         if (contentId == 0L)
             return Uri.EMPTY

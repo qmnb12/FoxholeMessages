@@ -1,5 +1,15 @@
 [
   {
+    "versionCode": 2276,
+    "versionName": "2.4.15",
+    "fixed": [
+      "A deleted message now stays deleted even if the app is closed immediately after tapping Delete",
+      "The delete is saved to disk as soon as you confirm it, not later in the background, and is re-applied when the app starts",
+      "Deleting a message also hides duplicate copies of the same provider message",
+      "Deleting a whole conversation uses the same durable delete journal"
+    ]
+  },
+  {
     "versionCode": 2275,
     "versionName": "2.4.14",
     "fixed": [

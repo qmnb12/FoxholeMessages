@@ -34,6 +34,7 @@ import dagger.android.DispatchingAndroidInjector
 import dagger.android.HasActivityInjector
 import dagger.android.HasBroadcastReceiverInjector
 import dagger.android.HasServiceInjector
+import dev.octoshrimpy.quik.BuildConfig
 import dev.octoshrimpy.quik.R
 import dev.octoshrimpy.quik.common.util.FileLoggingTree
 import dev.octoshrimpy.quik.injection.AppComponentManager
@@ -43,8 +44,13 @@ import dev.octoshrimpy.quik.manager.BillingManager
 import dev.octoshrimpy.quik.manager.ReferralManager
 import dev.octoshrimpy.quik.migration.QkMigration
 import dev.octoshrimpy.quik.migration.QkRealmMigration
+import dev.octoshrimpy.quik.model.Message
+import dev.octoshrimpy.quik.repository.ConversationRepository
+import dev.octoshrimpy.quik.repository.MessageRepository
 import dev.octoshrimpy.quik.service.PurgeTrashService
+import dev.octoshrimpy.quik.util.DiagLog
 import dev.octoshrimpy.quik.util.NightModeManager
+import dev.octoshrimpy.quik.util.Preferences
 import dev.octoshrimpy.quik.worker.HousekeepingWorker
 import io.realm.Realm
 import io.realm.RealmConfiguration
@@ -63,11 +69,14 @@ class QKApplication : Application(), HasActivityInjector, HasBroadcastReceiverIn
     @Inject lateinit var qkMigration: QkMigration
 
     @Inject lateinit var billingManager: BillingManager
+    @Inject lateinit var conversationRepo: ConversationRepository
     @Inject lateinit var dispatchingActivityInjector: DispatchingAndroidInjector<Activity>
     @Inject lateinit var dispatchingBroadcastReceiverInjector: DispatchingAndroidInjector<BroadcastReceiver>
     @Inject lateinit var dispatchingServiceInjector: DispatchingAndroidInjector<Service>
     @Inject lateinit var fileLoggingTree: FileLoggingTree
+    @Inject lateinit var messageRepo: MessageRepository
     @Inject lateinit var nightModeManager: NightModeManager
+    @Inject lateinit var prefs: Preferences
     @Inject lateinit var realmMigration: QkRealmMigration
     @Inject lateinit var referralManager: ReferralManager
     @Inject lateinit var workerFactory: WorkerFactory
@@ -104,6 +113,29 @@ class QKApplication : Application(), HasActivityInjector, HasBroadcastReceiverIn
 
         // configure timber logging
         Timber.plant(Timber.DebugTree(), fileLoggingTree)
+
+        // Diagnostics are debug-only and write short, non-content lines to Downloads.
+        DiagLog.enabled = BuildConfig.DEBUG
+
+        // A delete journaled from the UI may never have reached Realm if the process was killed
+        // first. Replay it before the first screen is shown, and recompute the conversations
+        // those messages belonged to so their previews stop pointing at a trashed message.
+        GlobalScope.launch(Dispatchers.IO) {
+            try {
+                val affectedThreads = messageRepo.replayPendingTrash()
+                if (affectedThreads.isNotEmpty()) {
+                    conversationRepo.updateConversations(affectedThreads)
+                }
+                logStartupDiagnostics()
+            } catch (error: Exception) {
+                Timber.e(error, "Unable to replay pending trash at startup")
+                DiagLog.log(
+                    this@QKApplication,
+                    "startup-error",
+                    error.javaClass.simpleName + ": " + (error.message ?: "")
+                )
+            }
+        }
 
         // FileLoggingTree only ever sees what's explicitly logged via Timber - an actual fatal
         // crash goes straight to the system's default handler and kills the process without
@@ -152,6 +184,64 @@ class QKApplication : Application(), HasActivityInjector, HasBroadcastReceiverIn
 
         // register, or re-register, housekeeping work manager
         HousekeepingWorker.register(applicationContext)
+    }
+
+    /**
+     * Debug-only snapshot of the pieces that decide whether a delete is really durable:
+     * the nullable deletedAt column, its current rows, the durable journal, and duplicate
+     * provider identities (which used to leave a second copy of the "deleted" message behind).
+     */
+    private fun logStartupDiagnostics() {
+        Realm.getDefaultInstance().use { realm ->
+            try {
+                val schema = realm.schema.get("Message")
+                val fieldType = schema?.getFieldType("deletedAt")?.toString() ?: "missing"
+                val nullable = schema?.isNullable("deletedAt")?.toString() ?: "unknown"
+                val total = realm.where(Message::class.java).count()
+                val trashed = realm.where(Message::class.java).isNotNull("deletedAt").count()
+                val pendingIds = prefs.getPendingTrashMessageIds()
+                val pendingIdentities = prefs.getPendingTrashIdentities()
+                val duplicates = realm.where(Message::class.java)
+                    .notEqualTo("contentId", 0L)
+                    .findAll()
+                    .groupBy { message -> message.type to message.contentId }
+                    .filterValues { messages -> messages.size > 1 }
+
+                DiagLog.log(
+                    this,
+                    "startup",
+                    "version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) " +
+                            "deletedAtType=$fieldType nullable=$nullable total=$total " +
+                            "trashed=$trashed pendingIds=${pendingIds.size} " +
+                            "pendingIdentities=${pendingIdentities.size} " +
+                            "duplicateGroups=${duplicates.size}"
+                )
+
+                if (pendingIds.isNotEmpty() || pendingIdentities.isNotEmpty()) {
+                    DiagLog.log(
+                        this,
+                        "startup-journal",
+                        "ids=$pendingIds identities=$pendingIdentities"
+                    )
+                }
+
+                duplicates.entries.take(5).forEach { (identity, messages) ->
+                    DiagLog.log(
+                        this,
+                        "startup-duplicate",
+                        "$identity count=${messages.size} " +
+                                "ids=${messages.map { it.id }} " +
+                                "deletedAt=${messages.map { it.deletedAt }}"
+                    )
+                }
+            } catch (error: Exception) {
+                DiagLog.log(
+                    this,
+                    "startup-diag-error",
+                    error.javaClass.simpleName + ": " + (error.message ?: "")
+                )
+            }
+        }
     }
 
     override fun activityInjector(): AndroidInjector<Activity> {

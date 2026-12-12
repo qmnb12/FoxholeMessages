@@ -59,6 +59,7 @@ import dev.octoshrimpy.quik.receiver.MessageDeliveredReceiver
 import dev.octoshrimpy.quik.receiver.MessageSentReceiver
 import dev.octoshrimpy.quik.receiver.SendDelayedMessageReceiver
 import dev.octoshrimpy.quik.receiver.SendDelayedMessageReceiver.Companion.MESSAGE_ID_EXTRA
+import dev.octoshrimpy.quik.util.DiagLog
 import dev.octoshrimpy.quik.util.ImageUtils
 import dev.octoshrimpy.quik.util.PhoneNumberUtils
 import dev.octoshrimpy.quik.util.Preferences
@@ -626,6 +627,21 @@ open class MessageRepositoryImpl @Inject constructor(
                             }
 
                         transaction.insertOrUpdate(messageToPersist)
+
+                        // A delete that has not reached Realm yet (or whose row was rebuilt
+                        // with a new id) still has to win over this provider snapshot.
+                        val journaled = messageToPersist.id in prefs.getPendingTrashMessageIds() ||
+                                messageToPersist.trashIdentity?.let { identity ->
+                                    identity in prefs.getPendingTrashIdentities()
+                                } == true
+                        if (journaled) {
+                            transaction.where(Message::class.java)
+                                .equalTo("id", messageToPersist.id)
+                                .findFirst()
+                                ?.let { persisted ->
+                                    if (persisted.deletedAt == null) persisted.deletedAt = now()
+                                }
+                        }
                     }
                 }
             }
@@ -1207,8 +1223,8 @@ open class MessageRepositoryImpl @Inject constructor(
     override fun deleteMessages(messageIds: Collection<Long>) {
         if (messageIds.isEmpty()) return
 
-        // Permanent delete also cancels any journal entry left over from an earlier trash.
-        prefs.clearPendingTrash(messageIds)
+        val deletedIds = LinkedHashSet<Long>()
+        val deletedIdentities = LinkedHashSet<String>()
 
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>(messageIds.size)
@@ -1222,6 +1238,8 @@ open class MessageRepositoryImpl @Inject constructor(
                     .findAll()
 
                 messages.forEach { message ->
+                    deletedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> deletedIdentities.add(identity) }
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1229,54 +1247,296 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
+            clearJournalAfterRemoval(realm, deletedIds, deletedIdentities)
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
+    }
+
+    /**
+     * Removes journal entries for rows that no longer exist. An identity stays journaled while a
+     * duplicate row of the same provider message is still in Trash, so it keeps being protected
+     * from provider syncs.
+     */
+    private fun clearJournalAfterRemoval(
+        realm: Realm,
+        removedIds: Collection<Long>,
+        candidateIdentities: Collection<String>
+    ) {
+        val stillTrashed = realm.where(Message::class.java)
+            .isNotNull("deletedAt")
+            .findAll()
+            .mapNotNull { message -> message.trashIdentity }
+            .toSet()
+
+        prefs.clearPendingTrash(removedIds)
+        prefs.clearPendingTrashIdentities(candidateIdentities - stillTrashed)
+    }
+
+    override fun journalPendingTrash(messageIds: Collection<Long>): MessageRepository.TrashJournal {
+        if (messageIds.isEmpty()) {
+            return MessageRepository.TrashJournal(emptySet(), emptySet())
+        }
+
+        // Commit the ids to disk before doing anything else. The caller may be about to hide
+        // the bubbles optimistically, and the process can die before the Realm write runs.
+        prefs.addPendingTrash(messageIds)
+
+        val journaledIds = LinkedHashSet(messageIds)
+        val identities = LinkedHashSet<String>()
+
+        // Resolve provider identities now. Local ids normally survive our full sync, but a
+        // rebuilt database or a duplicate row can leave the selected id pointing at nothing;
+        // the identity lets the next start hide the message anyway.
+        Realm.getDefaultInstance().use { realm ->
+            realm.where(Message::class.java)
+                .anyOf("id", messageIds.toLongArray())
+                .findAll()
+                .forEach { message ->
+                    journaledIds.add(message.id)
+                    message.trashIdentity?.let { identity -> identities.add(identity) }
+                }
+        }
+
+        prefs.addPendingTrash(journaledIds)
+        prefs.addPendingTrashIdentities(identities)
+        DiagLog.log(
+            context,
+            "trash-journal",
+            "ids=${journaledIds.size} identities=$identities"
+        )
+        return MessageRepository.TrashJournal(journaledIds, identities)
+    }
+
+    override fun journalPendingTrashThreads(
+        threadIds: Collection<Long>
+    ): MessageRepository.TrashJournal {
+        if (threadIds.isEmpty()) {
+            return MessageRepository.TrashJournal(emptySet(), emptySet())
+        }
+
+        val journaledIds = LinkedHashSet<Long>()
+        val identities = LinkedHashSet<String>()
+
+        Realm.getDefaultInstance().use { realm ->
+            realm.where(Message::class.java)
+                .anyOf("threadId", threadIds.toLongArray())
+                .findAll()
+                .forEach { message ->
+                    journaledIds.add(message.id)
+                    message.trashIdentity?.let { identity -> identities.add(identity) }
+                }
+        }
+
+        prefs.addPendingTrash(journaledIds)
+        prefs.addPendingTrashIdentities(identities)
+        DiagLog.log(
+            context,
+            "trash-journal-threads",
+            "threads=${threadIds.toList()} ids=${journaledIds.size} " +
+                    "identities=${identities.size}"
+        )
+        return MessageRepository.TrashJournal(journaledIds, identities)
     }
 
     override fun trashMessages(messageIds: Collection<Long>) {
         if (messageIds.isEmpty()) return
 
         // Journal first and commit to disk. The Realm write below can wait behind a full sync;
-        // if the process is killed during that wait, the next full sync replays the journal
-        // instead of letting the provider rebuild restore the message with deletedAt = null.
-        prefs.addPendingTrash(messageIds)
+        // if the process is killed during that wait, app start / the next sync replays the
+        // journal instead of letting the provider rebuild restore the message.
+        journalPendingTrash(messageIds)
+        DiagLog.log(context, "trash", "requested ids=$messageIds")
 
-        val matchedIds = mutableListOf<Long>()
+        val matchedIds = LinkedHashSet<Long>()
+        val matchedIdentities = LinkedHashSet<String>()
+
         Realm.getDefaultInstance().use { realm ->
             // Query inside the transaction so a concurrent provider sync cannot invalidate
             // pre-fetched rows between the query and the write. beginTransaction advances the
             // instance to the latest version without an extra blocking refresh() call.
             realm.executeTransaction { transaction ->
+                val toTrash = LinkedHashMap<Long, Message>()
+
                 transaction.where(Message::class.java)
                     .anyOf("id", messageIds.toLongArray())
                     .findAll()
                     .forEach { message ->
-                        matchedIds.add(message.id)
-                        if (message.deletedAt == null) message.deletedAt = now()
+                        toTrash[message.id] = message
+
+                        // The same provider message can have more than one local row (older
+                        // builds inserted a fresh row for every provider update). Deleting the
+                        // bubble the user picked must hide the message, not leave an identical
+                        // duplicate behind that looks like the delete failed.
+                        message.trashIdentity?.let { identity ->
+                            matchedIdentities.add(identity)
+                            transaction.where(Message::class.java)
+                                .equalTo("type", message.type)
+                                .equalTo("contentId", message.contentId)
+                                .findAll()
+                                .forEach { duplicate -> toTrash[duplicate.id] = duplicate }
+                        }
                     }
+
+                toTrash.values.forEach { message ->
+                    matchedIds.add(message.id)
+                    if (message.deletedAt == null) message.deletedAt = now()
+                }
+
+                // Persist every row that was actually hidden, including duplicates, before the
+                // Realm transaction commits. If the process dies after this point the journal
+                // still replays the delete on the next start even if the transaction rolled
+                // back. Ids that did not match stay journaled so a later import can still be
+                // trashed. Deliberately do not clear the journal here: it is the only thing
+                // that can restore a delete if a later provider sync clobbers deletedAt.
+                prefs.addPendingTrash(matchedIds)
+                prefs.addPendingTrashIdentities(matchedIdentities)
             }
         }
 
-        // Ids that did not match stay journaled so the next full sync can apply them after it
-        // rebuilds the provider rows.
-        prefs.clearPendingTrash(matchedIds)
+        DiagLog.log(
+            context,
+            "trash",
+            "committed matched=${matchedIds.size} identities=$matchedIdentities"
+        )
+    }
+
+    override fun replayPendingTrash(): Set<Long> {
+        val pendingIds = prefs.getPendingTrashMessageIds()
+        val pendingIdentities = prefs.getPendingTrashIdentities()
+
+        if (pendingIds.isEmpty() && pendingIdentities.isEmpty()) {
+            // Nothing to replay. Still rebuild the registry from rows that are already in
+            // Trash, so deletes made by builds that cleared the journal early are protected
+            // from this point on. Skip the write when there is no Trash at all.
+            val hasTrashed = Realm.getDefaultInstance().use { realm ->
+                realm.where(Message::class.java).isNotNull("deletedAt").count() > 0
+            }
+            if (!hasTrashed) return emptySet()
+        }
+
+        val affectedThreads = LinkedHashSet<Long>()
+        val appliedIds = LinkedHashSet<Long>()
+        val appliedIdentities = LinkedHashSet<String>()
+
+        Realm.getDefaultInstance().use { realm ->
+            realm.executeTransaction { transaction ->
+                // Seed the durability registry with everything that is already in Trash. This
+                // makes the journal self-healing across upgrades and manual restores.
+                transaction.where(Message::class.java)
+                    .isNotNull("deletedAt")
+                    .findAll()
+                    .forEach { message ->
+                        appliedIds.add(message.id)
+                        message.trashIdentity?.let { identity ->
+                            appliedIdentities.add(identity)
+                        }
+                    }
+
+                val targets = LinkedHashMap<Long, Message>()
+
+                if (pendingIds.isNotEmpty()) {
+                    transaction.where(Message::class.java)
+                        .anyOf("id", pendingIds.toLongArray())
+                        .findAll()
+                        .forEach { message -> targets[message.id] = message }
+                }
+
+                pendingIdentities.forEach { identity ->
+                    val parsed = parseTrashIdentity(identity) ?: return@forEach
+                    transaction.where(Message::class.java)
+                        .equalTo("type", parsed.first)
+                        .equalTo("contentId", parsed.second)
+                        .findAll()
+                        .forEach { message -> targets[message.id] = message }
+                }
+
+                // An id-only journal entry may point at one of several duplicate rows for the
+                // same provider message. Hide every sibling too, and journal the identity so a
+                // later sync cannot restore the duplicate the user never saw.
+                targets.values
+                    .mapNotNull { message -> message.trashIdentity }
+                    .distinct()
+                    .forEach { identity ->
+                        appliedIdentities.add(identity)
+                        val parsed = parseTrashIdentity(identity) ?: return@forEach
+                        transaction.where(Message::class.java)
+                            .equalTo("type", parsed.first)
+                            .equalTo("contentId", parsed.second)
+                            .findAll()
+                            .forEach { message -> targets[message.id] = message }
+                    }
+
+                targets.values.forEach { message ->
+                    appliedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> appliedIdentities.add(identity) }
+                    // Recompute the conversation even when deletedAt was already set: the
+                    // process may have died after the trash write but before it refreshed the
+                    // conversation preview, which would otherwise still point at the message.
+                    affectedThreads.add(message.threadId)
+                    if (message.deletedAt == null) message.deletedAt = now()
+                }
+
+                prefs.addPendingTrash(appliedIds)
+                prefs.addPendingTrashIdentities(appliedIdentities)
+            }
+        }
+
+        DiagLog.log(
+            context,
+            "trash-replay",
+            "pendingIds=${pendingIds.size} pendingIdentities=${pendingIdentities.size} " +
+                    "appliedIds=${appliedIds.size} appliedIdentities=${appliedIdentities.size} " +
+                    "affectedThreads=$affectedThreads"
+        )
+        return affectedThreads
     }
 
     override fun restoreMessages(messageIds: Collection<Long>) {
         if (messageIds.isEmpty()) return
 
-        // Clear the journal before the Realm write so a sync that runs afterwards cannot
-        // re-trash a message that the user just restored.
-        prefs.clearPendingTrash(messageIds)
+        val restoredIds = LinkedHashSet<Long>()
+        val restoredIdentities = LinkedHashSet<String>()
 
         Realm.getDefaultInstance().use { realm ->
             realm.executeTransaction { transaction ->
+                val toRestore = LinkedHashMap<Long, Message>()
+
                 transaction.where(Message::class.java)
                     .anyOf("id", messageIds.toLongArray())
                     .findAll()
-                    .forEach { message -> message.deletedAt = null }
+                    .forEach { message ->
+                        toRestore[message.id] = message
+                        message.trashIdentity?.let { identity ->
+                            restoredIdentities.add(identity)
+                            transaction.where(Message::class.java)
+                                .equalTo("type", message.type)
+                                .equalTo("contentId", message.contentId)
+                                .findAll()
+                                .forEach { duplicate -> toRestore[duplicate.id] = duplicate }
+                        }
+                    }
+
+                toRestore.values.forEach { message ->
+                    restoredIds.add(message.id)
+                    message.deletedAt = null
+                }
+
+                // Clear the journal before the transaction commits. Clearing it afterwards
+                // leaves a window where the process can die after the restore committed but
+                // before the journal is cleared, and the next startup would trash the message
+                // the user just restored. Every duplicate row of an identity is restored
+                // above, so the identity has no reason to stay journaled.
+                prefs.clearPendingTrash(restoredIds)
+                prefs.clearPendingTrashIdentities(restoredIdentities)
             }
         }
+    }
+
+    private fun parseTrashIdentity(identity: String): Pair<String, Long>? {
+        val separator = identity.indexOf(':')
+        if (separator <= 0) return null
+        val contentId = identity.substring(separator + 1).toLongOrNull() ?: return null
+        return identity.substring(0, separator) to contentId
     }
 
     override fun getDeletedMessages(): RealmResults<Message> =
@@ -1289,7 +1549,8 @@ open class MessageRepositoryImpl @Inject constructor(
     override fun purgeTrash(maxAgeDays: Int) {
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
-            val purgedIds = ArrayList<Long>()
+            val purgedIds = LinkedHashSet<Long>()
+            val purgedIdentities = LinkedHashSet<String>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1302,6 +1563,7 @@ open class MessageRepositoryImpl @Inject constructor(
 
                 messages.forEach { message ->
                     purgedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> purgedIdentities.add(identity) }
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1309,7 +1571,7 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
-            prefs.clearPendingTrash(purgedIds)
+            clearJournalAfterRemoval(realm, purgedIds, purgedIdentities)
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
     }
@@ -1317,7 +1579,8 @@ open class MessageRepositoryImpl @Inject constructor(
     override fun emptyTrash() {
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
-            val purgedIds = ArrayList<Long>()
+            val purgedIds = LinkedHashSet<Long>()
+            val purgedIdentities = LinkedHashSet<String>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1326,6 +1589,7 @@ open class MessageRepositoryImpl @Inject constructor(
 
                 messages.forEach { message ->
                     purgedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> purgedIdentities.add(identity) }
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1333,7 +1597,7 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
-            prefs.clearPendingTrash(purgedIds)
+            clearJournalAfterRemoval(realm, purgedIds, purgedIdentities)
             uris.forEach { uri -> context.contentResolver.delete(uri, null, null) }
         }
     }
@@ -1353,6 +1617,8 @@ open class MessageRepositoryImpl @Inject constructor(
     override fun deleteOldMessages(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
+            val deletedIds = LinkedHashSet<Long>()
+            val deletedIdentities = LinkedHashSet<String>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1363,6 +1629,8 @@ open class MessageRepositoryImpl @Inject constructor(
                     .findAll()
 
                 messages.forEach { message ->
+                    deletedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> deletedIdentities.add(identity) }
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1370,6 +1638,7 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
+            clearJournalAfterRemoval(realm, deletedIds, deletedIdentities)
             uris.forEach {
                 uri -> context.contentResolver.delete(uri, null, null)
             }
@@ -1391,6 +1660,8 @@ open class MessageRepositoryImpl @Inject constructor(
     override fun deleteOldOtps(maxAgeDays: Int) =
         Realm.getDefaultInstance().use { realm ->
             val uris = ArrayList<Uri>()
+            val deletedIds = LinkedHashSet<Long>()
+            val deletedIdentities = LinkedHashSet<String>()
 
             realm.executeTransaction { transaction ->
                 val messages = transaction.where(Message::class.java)
@@ -1402,6 +1673,8 @@ open class MessageRepositoryImpl @Inject constructor(
                     .findAll()
 
                 messages.forEach { message ->
+                    deletedIds.add(message.id)
+                    message.trashIdentity?.let { identity -> deletedIdentities.add(identity) }
                     val uri = message.getUri()
                     if (uri != Uri.EMPTY) uris.add(uri)
                 }
@@ -1409,6 +1682,7 @@ open class MessageRepositoryImpl @Inject constructor(
                 messages.deleteAllFromRealm()
             }
 
+            clearJournalAfterRemoval(realm, deletedIds, deletedIdentities)
             uris.forEach {
                 uri -> context.contentResolver.delete(uri, null, null)
             }

@@ -91,9 +91,18 @@ class Preferences @Inject constructor(
         const val OTP_RETENTION_30_DAYS = 30
 
         // Soft deletes are journaled here before the Realm write. If the process dies while
-        // the write is waiting behind a full sync, the next sync replays the journal instead
-        // of letting the provider rebuild restore the message with deletedAt = null.
+        // the write is waiting behind a full sync, the next sync (or app start) replays the
+        // journal instead of letting the provider rebuild restore the message.
+        //
+        // Entries deliberately stay until the message is restored or permanently deleted.
+        // Clearing them as soon as the Realm write commits assumes nothing will ever clobber
+        // deletedAt again; a single sync that does would resurrect the message for good.
         private const val PENDING_TRASH_MESSAGE_IDS = "fh_pendingTrashMessageIds"
+
+        // Provider identities ("sms:123") of trashed messages. The local id survives our own
+        // full sync, but it does not survive a database rebuilt from scratch and it cannot
+        // identify duplicate rows of the same provider message. The identity can.
+        private const val PENDING_TRASH_IDENTITIES = "fh_pendingTrashIdentities"
     }
 
     private val pendingTrashLock = Any()
@@ -317,6 +326,45 @@ class Preferences @Inject constructor(
 
             messageIds.forEach { id -> pending.remove(id.toString()) }
             sharedPrefs.edit().putStringSet(PENDING_TRASH_MESSAGE_IDS, pending).commit()
+        }
+    }
+
+    /**
+     * Records the provider identities of trashed messages. See [addPendingTrash] for why this
+     * is committed synchronously and why entries are not cleared after the Realm write.
+     */
+    fun addPendingTrashIdentities(identities: Collection<String>) {
+        if (identities.isEmpty()) return
+
+        synchronized(pendingTrashLock) {
+            val pending = sharedPrefs
+                .getStringSet(PENDING_TRASH_IDENTITIES, emptySet())
+                .orEmpty()
+                .toMutableSet()
+
+            pending.addAll(identities)
+            sharedPrefs.edit().putStringSet(PENDING_TRASH_IDENTITIES, pending).commit()
+        }
+    }
+
+    fun getPendingTrashIdentities(): Set<String> = synchronized(pendingTrashLock) {
+        sharedPrefs
+            .getStringSet(PENDING_TRASH_IDENTITIES, emptySet())
+            .orEmpty()
+            .toSet()
+    }
+
+    fun clearPendingTrashIdentities(identities: Collection<String>) {
+        if (identities.isEmpty()) return
+
+        synchronized(pendingTrashLock) {
+            val pending = sharedPrefs
+                .getStringSet(PENDING_TRASH_IDENTITIES, emptySet())
+                .orEmpty()
+                .toMutableSet()
+
+            pending.removeAll(identities.toSet())
+            sharedPrefs.edit().putStringSet(PENDING_TRASH_IDENTITIES, pending).commit()
         }
     }
 }

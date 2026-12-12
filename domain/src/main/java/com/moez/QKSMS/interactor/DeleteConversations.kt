@@ -21,6 +21,7 @@ package dev.octoshrimpy.quik.interactor
 import dev.octoshrimpy.quik.manager.NotificationManager
 import dev.octoshrimpy.quik.repository.ConversationRepository
 import io.reactivex.Flowable
+import timber.log.Timber
 import javax.inject.Inject
 
 class DeleteConversations @Inject constructor(
@@ -35,9 +36,24 @@ class DeleteConversations @Inject constructor(
                 // Safety net: recompute lastMessage from remaining non-deleted messages. This
                 // keeps the conversation hidden if deleteConversations missed it on a stale
                 // Realm snapshot, and correctly unhides it if a new message arrived mid-delete.
-                .doOnNext { threadIds -> conversationRepo.updateConversations(threadIds.toList()) }
-                .doOnNext { threadIds -> threadIds.forEach(notificationManager::update) }
-                .flatMap { updateBadge.buildObservable(Unit) } // Update the badge
+                // Only the delete call above may report failure: once it committed, a preview
+                // or notification refresh error must not make the UI restore the conversation
+                // and cancel its durable trash journal.
+                .doOnNext { threadIds ->
+                    try {
+                        conversationRepo.updateConversations(threadIds.toList())
+                    } catch (error: Exception) {
+                        Timber.e(error, "Unable to refresh conversations after deleting them")
+                    }
+                }
+                .doOnNext { threadIds ->
+                    try {
+                        threadIds.forEach(notificationManager::update)
+                    } catch (error: Exception) {
+                        Timber.e(error, "Unable to refresh notifications after deleting")
+                    }
+                }
+                .flatMap { updateBadge.buildObservable(Unit).onErrorResumeNext(Flowable.empty()) }
     }
 
 }
