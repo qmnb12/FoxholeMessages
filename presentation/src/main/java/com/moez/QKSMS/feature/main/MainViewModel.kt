@@ -277,6 +277,10 @@ class MainViewModel @Inject constructor(
             onComplete = {
                 prefs.contactSyncVersion.set(CONTACT_SYNC_VERSION)
                 contactRepairStarted = false
+                // Conversation rows point at the old contact objects. Rebinding is driven by the
+                // conversation query's notification, so replace the visible result sets to make
+                // every adapter read the rebuilt contacts immediately.
+                refreshConversationData()
                 Timber.i("Contact cache rebuilt for identity repair")
             },
             onError = { error ->
@@ -284,6 +288,29 @@ class MainViewModel @Inject constructor(
                 Timber.w(error, "Contact identity repair failed")
             }
         )
+    }
+
+    /** Rebuilds every conversation-backed list after the contact cache changes underneath it. */
+    private fun refreshConversationData() {
+        newState {
+            val refreshedPage = when (val currentPage = page) {
+                is Inbox -> currentPage.copy(
+                    data = conversationRepo.getConversations(prefs.unreadAtTop.get())
+                )
+                is Archived -> currentPage.copy(
+                    data = conversationRepo.getConversations(prefs.unreadAtTop.get(), true)
+                )
+                else -> currentPage
+            }
+
+            copy(
+                page = refreshedPage,
+                tabData = buildTabData(conversationRepo, prefs.unreadAtTop.get()),
+                starredMessages = messageRepo.getStarredMessages(),
+                tabUnreadCounts = emptyMap()
+            )
+        }
+        refreshTabUnreadCounts()
     }
 
     override fun bindView(view: MainView) {
